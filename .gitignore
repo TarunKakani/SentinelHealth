@@ -1,0 +1,7 @@
+build/
+vcpkg_installed/
+data/
+.DS_Store
+compile_commands.json
+.cache/
+build-debug/
