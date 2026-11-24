@@ -16,6 +16,7 @@ classical and post-quantum cryptography, so they stay confidential if either fam
 | QR codes | nayuki-qr-code-generator (vcpkg), rendered server-side as SVG |
 | Private keys | `data/keys/<user>.key`, Argon2id + XChaCha20-Poly1305, mode 0600 |
 | Sessions | random 256-bit tokens; keys held in `sodium_malloc` memory, wiped on logout / idle timeout |
+| AI assistant | llama.cpp (vcpkg, Metal GPU on Apple silicon) running a local GGUF model in-process; no Python, no cloud |
 | Build | CMake + vcpkg (liboqs-cpp is header-only, fetched at a pinned commit) |
 
 ## Build & run
@@ -35,16 +36,27 @@ export VCPKG_ROOT=~/vcpkg
 cmake --preset default && cmake --build build -j
 ```
 
+The AI assistant needs a model file (about 2 GB, not committed). Download it once into `models/`:
+
+```bash
+curl -L -o models/qwen2.5-3b-instruct-q4_k_m.gguf https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf
+```
+
+Without a model the app works normally and the assistant reports itself disabled.
+
 ```bash
 ./build/sentinelhealth-server
 ```
 
-Then open <http://127.0.0.1:8080>. Run the tests with `ctest --preset default` (or `./build/sentinel-tests`).
+Then open <http://127.0.0.1:8080>. Run the tests with `ctest --preset default` (or `./build/sentinel-tests`). Set
+`SENTINEL_TEST_MODEL=models/qwen2.5-3b-instruct-q4_k_m.gguf` to also run the slower tests against the real model.
 
 Environment variables: `SENTINEL_PORT` (8080), `SENTINEL_DATA_DIR` (`./data`),
 `SENTINEL_WEB_DIR` (`./web`), `SENTINEL_IDLE_TIMEOUT` in seconds (900), and
 `SENTINEL_CLINIC_PASSPHRASE`, which unlocks the Clinic Authority key. A built-in development
-passphrase is used, with a warning, when it is unset.
+passphrase is used, with a warning, when it is unset. For the assistant: `SENTINEL_MODEL` (a `.gguf` path, or
+`off`; default: the first `.gguf` in `models/`), `SENTINEL_LLM_CONTEXT` (context window in tokens, 4096) and
+`SENTINEL_LLM_VERBOSE=1` (llama.cpp logs).
 
 ## How a record is protected
 
@@ -80,6 +92,24 @@ passphrase is used, with a warning, when it is unset.
   separate "Live tamper" button really corrupts a stored record, so you can watch the normal Records
   page refuse it.
 - **Benchmark**: latency and size, hybrid against classical-only.
+- **AI assistant** (local LLM, Qwen2.5-3B-Instruct through llama.cpp, about 30 tokens/s on an M3 GPU). It explains
+  data and never decides:
+  - **Explain this attack** on any Attack Lab result, for a non-expert audience.
+  - **Explain in plain language** on a record (patients), or a shareable summary (doctors).
+  - **Explain this prescription** (patients) or **Check this prescription** for blank or vague details (doctors).
+  - **Summarise** on the dashboard: who accessed my data (patients) or my recent activity (doctors), with
+    anything unusual called out.
+  - **Draft from notes** (doctors): rough notes become the New record form fields. Output is forced into
+    JSON by a GBNF grammar, and a deterministic grounding check flags every number or dosing term (BD, TDS,
+    "twice daily", q6h…) that is not in the doctor's notes. Nothing is signed until the doctor submits.
+  - **Assistant page**: a chat about how SentinelHealth protects data, grounded in a fixed fact sheet.
+
+  How it stays safe: the browser only names *what* to explain (a record id, a scenario); the server gathers the
+  data through the same permission and signature checks the app uses, so the model never sees anything the user
+  could not open, and never sees a record that failed verification. Untrusted text is stripped of chat control
+  tokens before it reaches the model (prompt-injection defence), the KV cache is cleared and zeroed after every
+  answer, prompts are wiped from our buffers, and every use is a signed audit entry (the question text is not
+  logged). Requests are queued jobs served by one worker thread; the browser polls for streamed text.
 
 ## API
 
@@ -100,6 +130,10 @@ passphrase is used, with a warning, when it is unset.
 | POST | `/api/lab/run` | `{scenario, target_id, year, qday}` |
 | POST | `/api/demo/tamper/<id>` | live tamper toggle |
 | GET | `/api/audit`, `/api/benchmark?iterations=N` | |
+| GET | `/api/assistant/status` | model, state, load progress |
+| POST | `/api/assistant/ask` | `{kind, target_id?, scenario?, year?, qday?, messages?, notes?}` → `{job}` |
+| GET | `/api/assistant/jobs/<id>` | streamed `text`, `state`, `stats`; `draft` + `warnings` for drafts |
+| POST | `/api/assistant/jobs/<id>/cancel` | |
 
 ## Layout
 
@@ -115,8 +149,11 @@ src/
   prescriptions.cpp     e-prescriptions, QR codes, pharmacy verification
   attack_lab.cpp        sandboxed attack scenarios
   benchmark.cpp         hybrid vs classical measurements
+  llm.cpp               llama.cpp wrapper: model loading, chat template, streaming generation
+  assistant.cpp         assistant jobs, grounded prompts, draft grammar and grounding check
   main.cpp              Crow routes and dashboards
 web/                index.html + app.js (app), verify.html + verify.js (pharmacy), style.css
+models/             local GGUF model (not committed)
 tests/              test_main.cpp (ctest)
 ```
 
@@ -130,5 +167,8 @@ tests/              test_main.cpp (ctest)
   which the backend cannot wipe.
 - Dispensing at the public pharmacy endpoint is recorded on the prescription but not in the signed
   audit log, because pharmacies have no keys.
+- The assistant is a 3B-parameter model and makes mistakes (for example it may expand "TDS" to "twice daily"
+  in prose, which the grounding check flags). Its answers are labelled as AI-generated and are not medical advice.
+  llama.cpp's internal buffers are freed but not zeroed between requests; the KV cache is.
 - Anyone holding a prescription's QR code can read it. That is by design (the paper is the
   capability), so treat it like a paper prescription.

@@ -21,6 +21,8 @@ find_package(unofficial-sodium CONFIG REQUIRED)
 find_package(unofficial-sqlite3 CONFIG REQUIRED)
 find_package(liboqs CONFIG REQUIRED)
 find_package(unofficial-nayuki-qr-code-generator CONFIG REQUIRED)
+find_package(ggml CONFIG REQUIRED)
+find_package(llama CONFIG REQUIRED)
 
 # liboqs-cpp is the official header-only C++ wrapper for liboqs. It is not in
 # the vcpkg registry, so it is fetched at a pinned commit.
@@ -41,14 +43,19 @@ add_library(sentinel_core
   src/vault.cpp
   src/prescriptions.cpp
   src/attack_lab.cpp
-  src/benchmark.cpp)
+  src/benchmark.cpp
+  src/llm.cpp
+  src/assistant.cpp)
 target_include_directories(sentinel_core
   PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
   PRIVATE ${liboqs_cpp_SOURCE_DIR}/include)
+# llama.cpp (local LLM inference, Metal on Apple silicon) powers the assistant.
+# Crow is header-only; the core uses only its JSON parser.
 target_link_libraries(sentinel_core
   PUBLIC  unofficial-sodium::sodium
   PRIVATE unofficial::sqlite3::sqlite3 OQS::oqs
-          unofficial::nayuki-qr-code-generator::nayuki-qr-code-generator)
+          unofficial::nayuki-qr-code-generator::nayuki-qr-code-generator
+          llama ggml::all Crow::Crow)
 target_compile_definitions(sentinel_core PRIVATE LIBOQS_CPP_VERSION="0.12.0")
 target_compile_options(sentinel_core PRIVATE -Wall -Wextra -Wpedantic)
 
@@ -56,7 +63,8 @@ target_compile_options(sentinel_core PRIVATE -Wall -Wextra -Wpedantic)
 add_executable(sentinelhealth-server src/main.cpp)
 target_link_libraries(sentinelhealth-server PRIVATE sentinel_core Crow::Crow)
 target_compile_definitions(sentinelhealth-server PRIVATE
-  SENTINEL_DEFAULT_WEB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/web")
+  SENTINEL_DEFAULT_WEB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/web"
+  SENTINEL_DEFAULT_MODEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/models")
 target_compile_options(sentinelhealth-server PRIVATE -Wall -Wextra)
 
 # --- Tests --------------------------------------------------------------------

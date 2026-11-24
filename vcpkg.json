@@ -5,8 +5,18 @@
   "description": "Hybrid classical + post-quantum health record vault",
   "dependencies": [
     "crow",
+    {
+      "name": "ggml",
+      "features": [
+        {
+          "name": "metal",
+          "platform": "osx"
+        }
+      ]
+    },
     "liboqs",
     "libsodium",
+    "llama-cpp",
     "nayuki-qr-code-generator",
     "sqlite3"
   ],

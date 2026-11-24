@@ -5,3 +5,4 @@ data/
 compile_commands.json
 .cache/
 build-debug/
+models/

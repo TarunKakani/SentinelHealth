@@ -71,7 +71,7 @@ const ACTIONS = {
   record_created: "created a record", record_opened: "opened a record", record_verified: "verified a record",
   tamper_detected: "hit a failed verification", tamper_simulated: "corrupted a stored record (live demo)",
   access_denied: "was denied access", rx_issued: "issued a prescription", rx_opened: "opened a prescription",
-  rx_revoked: "revoked a prescription", attack_lab: "ran an Attack Lab scenario",
+  rx_revoked: "revoked a prescription", attack_lab: "ran an Attack Lab scenario", assistant: "used the AI assistant",
 };
 
 const pill = (text, kind = "") => el("span", { class: `pill ${kind}` }, text);
@@ -98,12 +98,12 @@ let renderSeq = 0;
 const NAV = {
   doctor: [
     ["dashboard", "Dashboard", "◧"], ["records", "Records", "▤"], ["new-record", "New record", "+"],
-    ["prescriptions", "Prescriptions", "℞"], ["lab", "Attack Lab", "⚔"], ["audit", "Audit log", "☰"],
+    ["prescriptions", "Prescriptions", "℞"], ["lab", "Attack Lab", "⚔"], ["assistant", "Assistant", "✦"], ["audit", "Audit log", "☰"],
     ["benchmark", "Benchmark", "⏱"],
   ],
   patient: [
     ["dashboard", "Dashboard", "◧"], ["records", "My records", "▤"], ["prescriptions", "My prescriptions", "℞"],
-    ["lab", "Attack Lab", "⚔"], ["audit", "Access history", "☰"], ["benchmark", "Benchmark", "⏱"],
+    ["lab", "Attack Lab", "⚔"], ["assistant", "Assistant", "✦"], ["audit", "Access history", "☰"], ["benchmark", "Benchmark", "⏱"],
   ],
 };
 
@@ -115,6 +115,7 @@ const ROUTES = {
   "new-rx": renderNewRx,
   rx: renderRxDetail,
   lab: renderLab,
+  assistant: renderAssistant,
   audit: renderAudit,
   benchmark: renderBenchmark,
 };
@@ -234,9 +235,16 @@ function doctorDashboard(d) {
     el("div", { class: "grid-2" },
       panel("Recent records", recordsMini(d.recent_records, "doctor"), linkButton("#/records", "All", "ghost small")),
       panel("Recent prescriptions", rxMini(d.recent_prescriptions, "doctor"), linkButton("#/prescriptions", "All", "ghost small")),
-      panel("Your recent activity", activityList(d.activity, "Nothing yet.")),
+      activityPanel("Your recent activity", activityList(d.activity, "Nothing yet."), "Your recent activity"),
       securityCard(d)),
   ];
+}
+
+// An activity panel with a "✦ Summarise" button that streams an AI summary into it.
+function activityPanel(title, list, aiTitle, extra) {
+  const slot = el("div", { class: "ai-slot" });
+  return panel(title, el("div", {}, list, slot),
+    el("span", { class: "actions" }, explainButton("Summarise", slot, aiTitle, { kind: "access" }), extra || null));
 }
 
 function patientDashboard(d) {
@@ -256,8 +264,8 @@ function patientDashboard(d) {
           el("strong", {}, m.rx_code), el("span", { class: "hint" }, `from ${m.author} · valid until ${fmtDate(m.expires_at)}`),
           el("span", { class: "chip-cta" }, "Show QR →"))))) : null,
     el("div", { class: "grid-2" },
-      panel("Who accessed my data", activityList(d.activity, "Nobody else has accessed your records yet."),
-        linkButton("#/audit", "Full history", "ghost small")),
+      activityPanel("Who accessed my data", activityList(d.activity, "Nobody else has accessed your records yet."),
+        "Who accessed my data", linkButton("#/audit", "Full history", "ghost small")),
       panel("My records", recordsMini(d.recent_records, "patient"), linkButton("#/records", "All", "ghost small")),
       securityCard(d)),
   ];
@@ -300,12 +308,16 @@ async function openRecord(id, target) {
   }
   if (!ok) return toast(data.error || "Could not open record", true);
   const rec = data.record || {};
-  showDetail(target, el("h2", {}, rec.title || `Record #${id}`),
+  const slot = el("div", { class: "ai-slot" });
+  showDetail(target,
+    el("div", { class: "panel-head" }, el("h2", {}, rec.title || `Record #${id}`),
+      explainButton("Explain in plain language", slot, `Record #${id} in plain language`, { kind: "record", target_id: id }, { medical: true })),
     el("div", { class: "banner ok" }, "✓ Certificate and both signatures verified, then decrypted."),
     el("dl", { class: "fields" }, [["diagnosis", "Diagnosis"], ["medications", "Medications"], ["notes", "Notes"]].map(([k, label]) =>
       [el("dt", {}, label), el("dd", {}, rec[k] || "—")])),
     el("p", { class: "hint" }, `Patient ${data.meta.patient} · written by ${data.meta.author} · ${fmtTime(data.meta.created_at)}`),
-    checkPills(data.signature));
+    checkPills(data.signature),
+    slot);
 }
 
 async function verifyRecord(id, target) {
@@ -345,7 +357,69 @@ async function renderNewRecord() {
     el("label", {}, "Medications", el("input", { name: "medications", maxlength: 500 })),
     el("label", {}, "Notes", el("textarea", { name: "notes", rows: 5, maxlength: 10000 })),
     el("button", { type: "submit" }, "Encrypt, sign & store"));
-  return [pageHeader("New record", "Encrypted for the patient and you, then signed with your hybrid keys."), form];
+  return [pageHeader("New record", "Encrypted for the patient and you, then signed with your hybrid keys."), draftCard(form), form];
+}
+
+// "✦ Draft from notes": the local model turns rough notes into the form's fields.
+// Its output is constrained by a JSON grammar, and nothing is saved or signed until
+// the doctor reviews the form and submits it.
+function draftCard(form) {
+  const notes = el("textarea", { rows: 3, maxlength: 4000, placeholder: "e.g. 45M, 3 days fever 39C + dry cough, chest clear, SpO2 98%. Likely viral URTI. Paracetamol 500mg q6h prn, fluids, review in 1 wk if not better." });
+  const status = el("div", { class: "ai-draft-status" });
+  const btn = el("button", { type: "button", class: "ai-button" }, "✦ Draft the record");
+  const card = el("section", { class: "card ai-box draft" },
+    el("div", { class: "ai-head" }, el("span", { class: "ai-badge" }, "✦ AI"), el("strong", {}, "Draft from notes"),
+      el("span", { class: "hint" }, "Paste rough notes; the assistant fills in the form below for you to review.")),
+    notes, el("div", { class: "actions start" }, btn), status);
+  notes.setAttribute("aria-label", "Rough clinical notes");
+
+  btn.addEventListener("click", async () => {
+    if (!notes.value.trim()) return toast("Write some notes first.", true);
+    btn.disabled = true;
+    await assistantStatus();
+    status.replaceChildren(el("p", { class: "hint ai-wait" }, "Starting"));
+    const preview = el("pre", { class: "mono ai-json" });
+    runAssistantJob({ kind: "draft", notes: notes.value }, card, {
+      onText: (text, job) => {
+        if (!text) return status.replaceChildren(el("p", { class: "hint ai-wait" }, job.state === "queued" ? "Waiting for the model" : "Reading the notes"));
+        preview.textContent = text;
+        status.replaceChildren(el("p", { class: "hint ai-wait" }, "Drafting"), preview);
+      },
+      onDone: (job) => {
+        btn.disabled = false;
+        if (!job.draft) return status.replaceChildren(el("p", { class: "hint" }, "Stopped."));
+        for (const k of ["title", "diagnosis", "medications", "notes"]) {
+          const field = form.elements[k];
+          field.value = job.draft[k] || "";
+          field.classList.add("ai-filled");
+        }
+        const warnings = job.warnings || [];
+        // Point at the fields holding each flagged detail.
+        for (const w of warnings) {
+          const term = (w.match(/^"(.+)" is not/) || w.match(/number (\S+) is not/) || [])[1];
+          if (!term) continue;
+          for (const k of ["title", "diagnosis", "medications", "notes"])
+            if (form.elements[k].value.toLowerCase().includes(term)) form.elements[k].classList.add("ai-flagged");
+        }
+        status.replaceChildren(
+          warnings.length ? el("div", { class: "banner bad" },
+            el("strong", {}, `Grounding check: ${warnings.length} detail${warnings.length > 1 ? "s" : ""} in the draft ${warnings.length > 1 ? "are" : "is"} not in your notes. `),
+            "The model may have invented or reinterpreted them. Fix these before signing:",
+            el("ul", {}, warnings.map((w) => el("li", {}, w)))) : null,
+          el("div", { class: "banner warn" },
+            el("strong", {}, "Draft filled in below. "), "Review and correct every field before signing: you are signing it, not the AI.",
+            warnings.length ? null : " (Every number and dosing term in the draft was found in your notes.)"),
+          el("p", { class: "ai-meta" }, statsLine(job, assistantInfo)));
+        form.elements.title.focus();
+      },
+      onError: (msg) => {
+        btn.disabled = false;
+        status.replaceChildren(el("div", { class: "banner warn" }, msg));
+      },
+    });
+  });
+  form.addEventListener("input", (ev) => ev.target.classList.remove("ai-filled", "ai-flagged"));
+  return card;
 }
 
 // ---- Prescriptions -----------------------------------------------------------------------------
@@ -419,8 +493,12 @@ async function renderRxDetail(id) {
   if (!ok) return empty(data.error || "Could not open prescription.");
   const m = data.meta;
   const c = data.content || {};
+  const slot = el("div", { class: "ai-slot no-print" });
 
   const actions = [
+    me.role === "patient"
+      ? explainButton("Explain this prescription", slot, `${m.rx_code} explained`, { kind: "prescription", target_id: m.id }, { medical: true })
+      : explainButton("Check this prescription", slot, `${m.rx_code}: completeness check`, { kind: "prescription", target_id: m.id }, { medical: true }),
     el("button", { onclick: () => window.print() }, "Print / Save as PDF"),
     el("a", { class: "button ghost", href: data.verify_url, target: "_blank", rel: "noopener" }, "Open pharmacy view"),
     el("button", { class: "ghost", onclick: async () => {
@@ -468,6 +546,7 @@ async function renderRxDetail(id) {
     el("div", { class: "page-header no-print" },
       el("div", {}, el("a", { href: "#/prescriptions", class: "hint" }, "← Prescriptions"), el("h1", {}, `Prescription ${m.rx_code}`)),
       el("div", { class: "actions" }, ...actions)),
+    slot,
     card,
   ];
 }
@@ -511,7 +590,7 @@ async function renderLab() {
     const { ok, data } = await api("/api/lab/run", { method: "POST", body: p });
     if (button) button.disabled = false;
     if (!ok) return toast(data.error || "Scenario failed to run", true);
-    result.replaceChildren(labResult(s, data));
+    result.replaceChildren(labResult(s, data, p));
     result.scrollIntoView({ behavior: "smooth", block: "start" });
   }
   year.addEventListener("input", syncYear);
@@ -574,11 +653,15 @@ async function renderLab() {
   ];
 }
 
-function labResult(s, r) {
+function labResult(s, r, params) {
   const icon = (st) => st.actor === "attacker" ? "➤" : st.actor === "info" ? "ℹ" : st.passed ? "✓" : "✗";
   const stepClass = (st) => st.actor === "system" ? `system ${st.passed ? "pass" : "fail"}` : st.actor;
+  const slot = el("div", { class: "ai-slot" });
   return el("section", { class: "card lab-result", "data-scenario": s.id },
-    el("div", { class: "panel-head" }, el("h2", {}, r.title), el("span", { class: "hint" }, `Target: ${s.target}`)),
+    el("div", { class: "panel-head" }, el("h2", {}, r.title),
+      el("span", { class: "actions" }, el("span", { class: "hint" }, `Target: ${s.target}`),
+        params ? explainButton("Explain this attack", slot, `${r.title}, explained`, { kind: "attack", ...params, target_id: params.target_id }) : null)),
+    slot,
     el("div", { class: `banner ${r.attack_succeeded ? "bad" : "ok"}` },
       el("strong", {}, r.attack_succeeded ? "Attack succeeded. " : "Attack blocked. "), r.verdict),
     el("ol", { class: "timeline" }, r.steps.map((st) =>
@@ -610,6 +693,262 @@ function scoreboard(rows, rerun) {
         el("td", {}, pill(d.attack_succeeded ? "Breached" : "Blocked", d.attack_succeeded ? "bad" : "ok")),
         el("td", {}, pill(d.classical_succeeds ? "Breached" : "Blocked", d.classical_succeeds ? "bad" : "ok")),
         el("td", { class: "actions" }, el("button", { class: "small ghost", onclick: () => rerun(s) }, "Details"))))))));
+}
+
+// ---- Assistant (local LLM) -------------------------------------------------------------------------
+// The model runs inside the C++ server. The browser asks for an explanation by
+// naming *what* to explain (a record id, a scenario, ...); the server gathers the
+// data itself under the user's permissions, so the page never ships health data
+// to the model. Answers stream in by polling the job.
+
+let assistantInfo = null;
+
+async function assistantStatus(refresh = false) {
+  if (assistantInfo && !refresh && assistantInfo.state === "ready") return assistantInfo;
+  const { ok, data } = await api("/api/assistant/status");
+  assistantInfo = ok ? data : { state: "error", detail: data.error || "unavailable" };
+  return assistantInfo;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Renders the small Markdown subset the prompts ask for: paragraphs, "-" / "1." lists, **bold**.
+function renderMarkdown(text) {
+  const inline = (line) => line.split(/(\*\*[^*]+\*\*)/g).filter(Boolean).map((part) =>
+    /^\*\*[^*]+\*\*$/.test(part) ? el("strong", {}, part.slice(2, -2)) : part);
+  const nodes = [];
+  let list = null, para = null;
+  for (const raw of text.replace(/\r/g, "").split("\n")) {
+    const line = raw.trim().replace(/^#{1,6}\s+/, "");
+    const bullet = line.match(/^([-*•]|\d+[.)])\s+(.*)$/);
+    if (!line) { list = null; para = null; continue; }
+    if (bullet) {
+      const ordered = /\d/.test(bullet[1]);
+      if (!list || list.ordered !== ordered) {
+        list = { ordered, node: el(ordered ? "ol" : "ul", {}) };
+        nodes.push(list.node);
+      }
+      list.node.append(el("li", {}, inline(bullet[2])));
+      para = null;
+    } else {
+      list = null;
+      if (!para) { para = el("p", {}); nodes.push(para); } else para.append(el("br"));
+      para.append(...inline(line).map((n) => (n instanceof Node ? n : document.createTextNode(n))));
+    }
+  }
+  return nodes;
+}
+
+function statsLine(job, info) {
+  const s = job.stats || {};
+  const tps = s.generate_ms > 0 ? (s.generated_tokens / (s.generate_ms / 1000)).toFixed(1) : null;
+  const model = info?.model;
+  return [
+    model ? model.name : "Local model",
+    `${s.generated_tokens || 0} tokens`,
+    tps ? `${tps} tokens/s` : null,
+    s.prompt_tokens ? `read ${s.prompt_tokens} prompt tokens in ${s.prompt_ms >= 1000 ? (s.prompt_ms / 1000).toFixed(1) + " s" : Math.round(s.prompt_ms) + " ms"}` : null,
+    model?.gpu_offload ? "ran on this machine's GPU" : "ran on this machine",
+    "nothing left 127.0.0.1",
+  ].filter(Boolean).join(" · ");
+}
+
+// Starts a job and streams it. Handlers: onText(text, job), onDone(job), onError(msg).
+// Stops polling (and cancels) once `owner` is no longer in the page.
+async function runAssistantJob(body, owner, { onText, onDone, onError }) {
+  const { ok, data } = await api("/api/assistant/ask", { method: "POST", body });
+  if (!ok) return onError(data.error || "The assistant could not start.");
+  const id = data.job;
+  owner.dataset.job = id;
+  while (true) {
+    await sleep(200);
+    if (!owner.isConnected || owner.dataset.job !== id) {
+      api(`/api/assistant/jobs/${id}/cancel`, { method: "POST" });
+      return;
+    }
+    const r = await api(`/api/assistant/jobs/${id}`);
+    if (!r.ok) return onError(r.data.error || "Lost the assistant job.");
+    const job = r.data;
+    onText(job.text, job);
+    if (job.state === "done") return onDone(job);
+    if (job.state === "error") return onError(job.error || "The assistant failed.");
+    if (job.state === "cancelled") return onDone(job);
+  }
+}
+
+const DISCLAIMER = {
+  medical: "AI-generated by a small model running on this computer. It can make mistakes and is not medical advice; your doctor or pharmacist has the final word.",
+  general: "AI-generated by a small model running on this computer. It can make mistakes.",
+};
+
+// A card that streams one explanation. `body` is the /api/assistant/ask request.
+function assistantBox(title, body, { medical = false } = {}) {
+  const out = el("div", { class: "ai-output", "aria-live": "polite" }, el("p", { class: "hint ai-wait" }, "Starting"));
+  const meta = el("p", { class: "ai-meta" });
+  const stop = el("button", { class: "ghost small", onclick: () => {
+    if (box.dataset.job) api(`/api/assistant/jobs/${box.dataset.job}/cancel`, { method: "POST" });
+    stop.disabled = true;
+  } }, "Stop");
+  const close = el("button", { class: "ghost small", "aria-label": "Close", onclick: () => box.remove() }, "✕");
+  const box = el("section", { class: "card ai-box no-print" },
+    el("div", { class: "ai-head" }, el("span", { class: "ai-badge" }, "✦ AI"), el("strong", {}, title),
+      el("span", { class: "ai-head-actions" }, stop, close)),
+    out,
+    el("p", { class: "ai-disclaimer" }, medical ? DISCLAIMER.medical : DISCLAIMER.general),
+    meta);
+
+  assistantStatus().then((info) => runAssistantJob(body, box, {
+    onText: (text, job) => {
+      if (text) out.replaceChildren(...renderMarkdown(text));
+      else out.replaceChildren(el("p", { class: "hint ai-wait" }, job.state === "queued"
+        ? `Waiting for the model (position ${job.queue_position} in the queue)` : "Reading the data"));
+    },
+    onDone: (job) => {
+      stop.remove();
+      if (job.state === "cancelled") meta.textContent = "Stopped.";
+      else meta.textContent = statsLine(job, info) + (job.stats?.hit_token_limit ? " · reached the length limit" : "");
+    },
+    onError: (msg) => {
+      stop.remove();
+      out.replaceChildren(el("div", { class: "banner warn" }, msg));
+    },
+  }));
+  return box;
+}
+
+// A "✦ Explain" button that opens (or re-opens) an assistant box inside `slot`.
+function explainButton(label, slot, title, body, opts) {
+  return el("button", { class: "ai-button small", onclick: () => {
+    slot.replaceChildren(assistantBox(title, typeof body === "function" ? body() : body, opts));
+    slot.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  } }, `✦ ${label}`);
+}
+
+// ---- Assistant page: status + chat -------------------------------------------------------------------
+
+const chat = { messages: [] };  // this tab's conversation; never stored
+
+const SUGGESTIONS = {
+  doctor: [
+    "What happens if someone steals the database?",
+    "Why does every record need two signatures?",
+    "What is Q-day and why should a clinic care now?",
+    "How does a pharmacy know a prescription is genuine?",
+    "What does the Clinic Authority protect against?",
+  ],
+  patient: [
+    "Who can read my medical records?",
+    "What happens if someone steals the database?",
+    "How does the QR code on my prescription work?",
+    "What is Q-day and why does it matter for my data?",
+    "How do I see who accessed my records?",
+  ],
+};
+
+function statusCard(info) {
+  const m = info.model;
+  const state = { ready: ["Ready", "ok"], loading: ["Loading", "warn"], disabled: ["Disabled", "bad"], error: ["Error", "bad"] }[info.state] || [info.state, ""];
+  return panel("Local model", el("div", { class: "security" },
+    el("div", { class: "sec-row" }, pill(state[0], state[1]),
+      el("span", {}, info.state === "loading" ? `${info.detail} (${Math.round((info.load_progress || 0) * 100)}%)` : info.detail)),
+    m ? el("dl", { class: "fields compact" },
+      el("dt", {}, "Model"), el("dd", {}, m.name),
+      el("dt", {}, "Details"), el("dd", {}, `${m.description} · ${(m.parameters / 1e9).toFixed(2)} B parameters · ${(m.size_bytes / 1e9).toFixed(2)} GB`),
+      el("dt", {}, "Context"), el("dd", {}, `${m.context_tokens} tokens`),
+      el("dt", {}, "Runs on"), el("dd", {}, m.gpu_offload ? "This computer's GPU (llama.cpp, in-process)" : "This computer's CPU (llama.cpp, in-process)"),
+      el("dt", {}, "Network"), el("dd", {}, "None. Prompts and answers never leave 127.0.0.1.")) : null));
+}
+
+function capabilities() {
+  const items = me.role === "doctor" ? [
+    ["Explain an attack", "Attack Lab → launch an attack → ✦ Explain this attack", "#/lab"],
+    ["Patient-friendly record summary", "Records → Open → ✦ Explain in plain language", "#/records"],
+    ["Prescription completeness check", "Prescriptions → a prescription → ✦ Check this prescription", "#/prescriptions"],
+    ["Draft a record from rough notes", "New record → ✦ Draft from notes", "#/new-record"],
+    ["Summarise your activity", "Dashboard → ✦ Summarise", "#/dashboard"],
+  ] : [
+    ["Explain an attack", "Attack Lab → launch an attack → ✦ Explain this attack", "#/lab"],
+    ["Explain my record", "My records → Open → ✦ Explain in plain language", "#/records"],
+    ["Explain my prescription", "My prescriptions → a prescription → ✦ Explain this prescription", "#/prescriptions"],
+    ["Who accessed my data?", "Dashboard → ✦ Summarise", "#/dashboard"],
+  ];
+  return panel("What it can do", el("ul", { class: "mini-list" }, items.map(([t, how, href]) =>
+    el("li", {}, el("span", {}, el("a", { href }, t)), el("span", { class: "hint" }, how)))),
+    el("span", { class: "hint" }, "Every use is signed in the audit log"));
+}
+
+async function renderAssistant() {
+  const info = await assistantStatus(true);
+  const log = el("div", { class: "chat-log", "aria-live": "polite" });
+  const input = el("textarea", { rows: 2, maxlength: 2000, placeholder: "Ask about SentinelHealth's security, the Attack Lab, or how to use the app…", "aria-label": "Your question" });
+  const send = el("button", { type: "submit" }, "Send");
+  const stopBtn = el("button", { type: "button", class: "ghost hidden" }, "Stop");
+  const ready = info.state === "ready";
+
+  const bubble = (m) => el("div", { class: `msg ${m.role}` },
+    el("div", { class: "msg-who" }, m.role === "user" ? "You" : "✦ Assistant"),
+    el("div", { class: "msg-body" }, m.role === "user" ? m.content : renderMarkdown(m.content)));
+
+  const drawLog = () => {
+    log.replaceChildren(...(chat.messages.length ? chat.messages.map(bubble)
+      : [el("p", { class: "hint" }, "Ask a question, or pick one below. This conversation stays in this tab and is not saved.")]));
+    log.scrollTop = log.scrollHeight;
+  };
+
+  async function ask(question) {
+    question = question.trim();
+    if (!question || send.disabled) return;
+    chat.messages.push({ role: "user", content: question });
+    const answer = { role: "assistant", content: "" };
+    const live = bubble(answer);
+    drawLog();
+    log.append(live);
+    const body = live.querySelector(".msg-body");
+    body.replaceChildren(el("span", { class: "hint ai-wait" }, "Thinking"));
+    input.value = "";
+    send.disabled = true;
+    stopBtn.classList.remove("hidden");
+    stopBtn.onclick = () => live.dataset.job && api(`/api/assistant/jobs/${live.dataset.job}/cancel`, { method: "POST" });
+    const finish = () => { send.disabled = false; stopBtn.classList.add("hidden"); input.focus(); };
+    await runAssistantJob({ kind: "chat", messages: chat.messages.slice(-12) }, live, {
+      onText: (text) => { if (text) { body.replaceChildren(...renderMarkdown(text)); log.scrollTop = log.scrollHeight; } },
+      onDone: (job) => {
+        answer.content = job.text || "(stopped)";
+        chat.messages.push(answer);
+        live.append(el("div", { class: "ai-meta" }, statsLine(job, info)));
+        finish();
+      },
+      onError: (msg) => {
+        chat.messages.pop();  // let the user retry the same question
+        input.value = question;
+        body.replaceChildren(el("div", { class: "banner warn" }, msg));
+        finish();
+      },
+    });
+  }
+
+  const form = el("form", { class: "chat-form", onsubmit: (ev) => { ev.preventDefault(); ask(input.value); } },
+    input, el("div", { class: "actions" }, stopBtn, send));
+  input.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); ask(input.value); }
+  });
+  if (!ready) { input.disabled = true; send.disabled = true; }
+  drawLog();
+
+  // While the model loads, refresh the page's status until it is ready.
+  if (info.state === "loading") setTimeout(() => location.hash === "#/assistant" && route(), 2000);
+
+  return [
+    pageHeader("Assistant", "A small language model running inside the SentinelHealth server. It explains; it never decides, and it only sees what you could open yourself.",
+      el("button", { class: "ghost", onclick: () => { chat.messages = []; drawLog(); } }, "Clear chat")),
+    el("section", { class: "card chat" },
+      log,
+      el("div", { class: "suggestions" }, SUGGESTIONS[me.role].map((q) =>
+        el("button", { type: "button", class: "chip", disabled: !ready, onclick: () => ask(q) }, q))),
+      form,
+      el("p", { class: "ai-disclaimer" }, DISCLAIMER.general)),
+    el("div", { class: "grid-2" }, statusCard(info), capabilities()),
+  ];
 }
 
 // ---- Audit ------------------------------------------------------------------------------------------

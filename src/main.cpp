@@ -8,6 +8,7 @@
 #include <set>
 #include <string>
 
+#include "sentinel/assistant.hpp"
 #include "sentinel/attack_lab.hpp"
 #include "sentinel/benchmark.hpp"
 #include "sentinel/clinic_authority.hpp"
@@ -28,6 +29,23 @@ constexpr const char* kDevClinicPassphrase = "sentinel-dev-clinic-authority";
 std::string env_or(const char* name, std::string fallback) {
   const char* v = std::getenv(name);
   return v && *v ? v : fallback;
+}
+
+// The assistant's model: SENTINEL_MODEL (a .gguf path, or "off"), otherwise the
+// first .gguf file in ./models or in the source tree's models/ directory.
+fs::path find_model() {
+  std::string configured = env_or("SENTINEL_MODEL", "");
+  if (configured == "off") return {};
+  if (!configured.empty()) return configured;
+  for (const fs::path& dir : {fs::path("models"), fs::path(SENTINEL_DEFAULT_MODEL_DIR)}) {
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) continue;
+    std::vector<fs::path> found;
+    for (const auto& entry : fs::directory_iterator(dir, ec))
+      if (entry.is_regular_file() && entry.path().extension() == ".gguf") found.push_back(entry.path());
+    if (!found.empty()) return *std::min_element(found.begin(), found.end());
+  }
+  return {};
 }
 
 // Rejects requests whose Host header is not ours (DNS-rebinding defence) and
@@ -320,6 +338,15 @@ int main() {
   PrescriptionService prescriptions(vault, base_url);
   AttackLab lab(vault, prescriptions);
 
+  AssistantConfig assistant_cfg;
+  assistant_cfg.model_path = find_model();
+  assistant_cfg.context_tokens = std::stoi(env_or("SENTINEL_LLM_CONTEXT", "4096"));
+  Assistant assistant(vault, prescriptions, lab, assistant_cfg);
+  if (assistant_cfg.model_path.empty())
+    std::cout << "Assistant disabled: no .gguf model in models/ (or set SENTINEL_MODEL)\n";
+  else
+    std::cout << "Assistant: loading " << assistant_cfg.model_path.filename().string() << " in the background\n";
+
   crow::App<LocalOnly> app;
   app.get_middleware<LocalOnly>().allowed_a = "127.0.0.1:" + std::to_string(port);
   app.get_middleware<LocalOnly>().allowed_b = "localhost:" + std::to_string(port);
@@ -561,6 +588,85 @@ int main() {
         return guarded([&] {
           auto s = vault.require_session(bearer_token(req));
           return json_response(200, crow::json::wvalue{{"flipped", vault.toggle_tamper(*s, id)}});
+        });
+      });
+
+  // ---- Assistant (local LLM) -------------------------------------------------------------
+  CROW_ROUTE(app, "/api/assistant/status")([&](const crow::request& req) {
+    return guarded([&] {
+      vault.require_session(bearer_token(req));
+      AssistantStatus st = assistant.status();
+      crow::json::wvalue j{{"state", st.state},
+                           {"detail", st.detail},
+                           {"load_progress", st.load_progress},
+                           {"queued", static_cast<std::uint64_t>(st.queued)}};
+      if (st.model) {
+        const ModelInfo& m = *st.model;
+        j["model"] = crow::json::wvalue{{"name", m.name},
+                                        {"description", m.description},
+                                        {"file", m.file},
+                                        {"parameters", m.parameters},
+                                        {"size_bytes", m.size_bytes},
+                                        {"context_tokens", m.context_tokens},
+                                        {"gpu_offload", m.gpu_offload}};
+      }
+      return json_response(200, j);
+    });
+  });
+
+  CROW_ROUTE(app, "/api/assistant/ask").methods(crow::HTTPMethod::Post)([&](const crow::request& req) {
+    return guarded([&] {
+      auto s = vault.require_session(bearer_token(req));
+      auto body = parse_body(req);
+      AssistantRequest r;
+      r.kind = str_field(body, "kind", 32);
+      r.target_id = int_field(body, "target_id", 0);
+      r.scenario = opt_str_field(body, "scenario", 64);
+      r.year = static_cast<int>(int_field(body, "year", 2040));
+      r.qday = static_cast<int>(int_field(body, "qday", 2035));
+      r.notes = opt_str_field(body, "notes", 4000);
+      if (body.has("messages")) {
+        if (body["messages"].t() != crow::json::type::List) throw VaultError(400, "'messages' must be a list");
+        for (const auto& m : body["messages"]) {
+          if (m.t() != crow::json::type::Object) throw VaultError(400, "each message must be an object");
+          r.messages.push_back({str_field(m, "role", 16), str_field(m, "content", 2000)});
+        }
+      }
+      return json_response(202, crow::json::wvalue{{"job", assistant.ask(*s, r)}});
+    });
+  });
+
+  CROW_ROUTE(app, "/api/assistant/jobs/<string>")([&](const crow::request& req, const std::string& id) {
+    return guarded([&] {
+      auto s = vault.require_session(bearer_token(req));
+      JobSnapshot j = assistant.poll(*s, id);
+      crow::json::wvalue out{{"id", j.id},
+                             {"kind", j.kind},
+                             {"state", j.state},
+                             {"text", j.text},
+                             {"queue_position", static_cast<std::uint64_t>(j.queue_position)}};
+      if (!j.error.empty()) out["error"] = j.error;
+      out["stats"] = crow::json::wvalue{{"prompt_tokens", j.stats.prompt_tokens},
+                                        {"generated_tokens", j.stats.generated_tokens},
+                                        {"prompt_ms", j.stats.prompt_ms},
+                                        {"generate_ms", j.stats.generate_ms},
+                                        {"hit_token_limit", j.stats.hit_token_limit}};
+      if (j.draft_json) {
+        out["draft"] = crow::json::load(*j.draft_json);
+        crow::json::wvalue::list warnings;
+        for (const auto& w : j.warnings) warnings.push_back(crow::json::wvalue(w));
+        out["warnings"] = std::move(warnings);
+      }
+      return json_response(200, out);
+    });
+  });
+
+  CROW_ROUTE(app, "/api/assistant/jobs/<string>/cancel").methods(crow::HTTPMethod::Post)(
+      [&](const crow::request& req, const std::string& id) {
+        return guarded([&] {
+          auto s = vault.require_session(bearer_token(req));
+          assistant.cancel(*s, id);
+          return json_response(200, crow::json::wvalue{{"ok", true}});
         });
       });
 
