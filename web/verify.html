@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Prescription Verification</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="verify.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="./">
+      <span class="logo" aria-hidden="true">◈</span>
+      <span>SentinelHealth</span>
+      <span class="tag">pharmacy verification</span>
+    </a>
+  </header>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <main class="pharmacy">
+    <div class="page-header">
+      <div>
+        <h1>Verify a prescription</h1>
+        <p class="hint">Scan or paste the code printed under the prescription's QR code. No account needed.</p>
+      </div>
+    </div>
+
+    <section class="card">
+      <form id="verify-form">
+        <label>Prescription code
+          <textarea id="code" name="code" rows="2" placeholder="SHRX1.RX-…" spellcheck="false" autocomplete="off" required></textarea>
+        </label>
+        <div class="actions start">
+          <button type="submit">Verify</button>
+          <label class="button ghost file-button" id="scan-label">Scan QR image
+            <input type="file" id="scan" accept="image/*" capture="environment">
+          </label>
+        </div>
+        <p class="hint" id="scan-hint"></p>
+      </form>
+    </section>
+
+    <div id="result"></div>
+  </main>
+</body>
+</html>

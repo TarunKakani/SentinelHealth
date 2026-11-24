@@ -5,10 +5,14 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <set>
 #include <string>
 
+#include "sentinel/attack_lab.hpp"
 #include "sentinel/benchmark.hpp"
+#include "sentinel/clinic_authority.hpp"
 #include "sentinel/crypto.hpp"
+#include "sentinel/prescriptions.hpp"
 #include "sentinel/session.hpp"
 #include "sentinel/storage.hpp"
 #include "sentinel/vault.hpp"
@@ -19,6 +23,7 @@ using namespace sentinel;
 namespace {
 
 constexpr std::size_t kMaxBody = 64 * 1024;
+constexpr const char* kDevClinicPassphrase = "sentinel-dev-clinic-authority";
 
 std::string env_or(const char* name, std::string fallback) {
   const char* v = std::getenv(name);
@@ -76,14 +81,26 @@ crow::json::rvalue parse_body(const crow::request& req) {
   return body;
 }
 
-std::string str_field(const crow::json::rvalue& body, const char* key) {
+std::string str_field(const crow::json::rvalue& body, const char* key, std::size_t max_len = 10000) {
   if (!body.has(key) || body[key].t() != crow::json::type::String)
     throw VaultError(400, std::string("missing string field '") + key + "'");
-  return std::string(body[key].s());
+  std::string v(body[key].s());
+  if (v.size() > max_len) throw VaultError(400, std::string("field '") + key + "' is too long");
+  return v;
+}
+
+std::string opt_str_field(const crow::json::rvalue& body, const char* key, std::size_t max_len = 10000) {
+  return body.has(key) ? str_field(body, key, max_len) : std::string();
+}
+
+std::int64_t int_field(const crow::json::rvalue& body, const char* key, std::int64_t fallback) {
+  if (!body.has(key)) return fallback;
+  if (body[key].t() != crow::json::type::Number) throw VaultError(400, std::string("field '") + key + "' must be a number");
+  return body[key].i();
 }
 
 SecureBuffer secure_field(const crow::json::rvalue& body, const char* key) {
-  std::string v = str_field(body, key);
+  std::string v = str_field(body, key, 1024);
   SecureBuffer out(reinterpret_cast<const std::uint8_t*>(v.data()), v.size());
   sodium_memzero(v.data(), v.size());
   return out;
@@ -101,6 +118,8 @@ crow::response guarded(Fn&& fn) {
     return error_response(500, "internal error");
   }
 }
+
+// ---- JSON views ------------------------------------------------------------------------------
 
 crow::json::wvalue to_json(const RecordMeta& m) {
   crow::json::wvalue j;
@@ -120,6 +139,149 @@ crow::json::wvalue to_json(const VerifyResult& v) {
   return j;
 }
 
+crow::json::wvalue to_json(const AuthorCheck& c) {
+  crow::json::wvalue j = to_json(c.sig);
+  j["certificate"] = c.cert.ok();
+  j["valid"] = c.ok();
+  return j;
+}
+
+crow::json::wvalue to_json(const RxMeta& m) {
+  crow::json::wvalue j;
+  j["id"] = m.id;
+  j["rx_code"] = m.rx_code;
+  j["patient"] = m.patient;
+  j["author"] = m.author;
+  j["issued_at"] = m.issued_at;
+  j["expires_at"] = m.expires_at;
+  if (m.dispensed_at) j["dispensed_at"] = *m.dispensed_at;
+  if (m.revoked_at) j["revoked_at"] = *m.revoked_at;
+  j["status"] = m.status;
+  return j;
+}
+
+crow::json::wvalue to_json(const AuditView& e) {
+  crow::json::wvalue j;
+  j["id"] = e.id;
+  j["ts"] = e.ts;
+  j["actor"] = e.actor;
+  j["action"] = e.action;
+  if (e.record_id) j["record_id"] = *e.record_id;
+  j["detail"] = e.detail;
+  j["entry_hash"] = e.entry_hash_hex;
+  j["chain_ok"] = e.chain_ok;
+  j["signature"] = to_json(e.signature);
+  return j;
+}
+
+crow::json::wvalue to_json(const Identity& id) {
+  return crow::json::wvalue{{"username", id.username},
+                            {"role", id.role},
+                            {"fingerprint", id.fingerprint},
+                            {"certified", id.certified},
+                            {"authority_fingerprint", id.authority_fingerprint}};
+}
+
+crow::json::wvalue to_json(const RxVerification& v) {
+  crow::json::wvalue j;
+  j["verdict"] = v.verdict;
+  j["message"] = v.message;
+  j["ok"] = v.ok();
+  j["dispensed_now"] = v.dispensed_now;
+  if (v.meta) j["meta"] = to_json(*v.meta);
+  if (v.check) j["check"] = to_json(*v.check);
+  if (!v.content_json.empty()) j["content"] = crow::json::load(v.content_json);
+  if (!v.doctor_fingerprint.empty()) j["doctor_fingerprint"] = v.doctor_fingerprint;
+  j["authority_fingerprint"] = v.authority_fingerprint;
+  return j;
+}
+
+// Whitelists and re-serialises a prescription so only well-formed fields are signed.
+std::string prescription_content(const crow::json::rvalue& body) {
+  if (!body.has("medications") || body["medications"].t() != crow::json::type::List)
+    throw VaultError(400, "missing list field 'medications'");
+  const auto& meds = body["medications"];
+  if (meds.size() < 1 || meds.size() > 10) throw VaultError(400, "a prescription needs 1-10 medications");
+  crow::json::wvalue::list list;
+  for (const auto& m : meds) {
+    if (m.t() != crow::json::type::Object) throw VaultError(400, "each medication must be an object");
+    std::string name = str_field(m, "name", 200);
+    if (name.empty()) throw VaultError(400, "medication name is required");
+    list.push_back(crow::json::wvalue{{"name", name},
+                                      {"dose", opt_str_field(m, "dose", 200)},
+                                      {"frequency", opt_str_field(m, "frequency", 200)},
+                                      {"duration", opt_str_field(m, "duration", 200)},
+                                      {"quantity", opt_str_field(m, "quantity", 200)}});
+  }
+  crow::json::wvalue content;
+  content["medications"] = std::move(list);
+  content["instructions"] = opt_str_field(body, "instructions", 2000);
+  return content.dump();
+}
+
+// Role-specific dashboard: identity, headline numbers, recent items and activity.
+crow::json::wvalue build_dashboard(Vault& vault, PrescriptionService& rx, const Session& s) {
+  auto records = vault.list_records(s);
+  auto rxs = rx.list(s);
+  auto audit = vault.audit(s);
+
+  bool integrity_ok = true;
+  for (const auto& e : audit) integrity_ok &= e.chain_ok && e.signature.ok();
+
+  auto count_status = [&](const char* status) {
+    return static_cast<std::int64_t>(std::count_if(rxs.begin(), rxs.end(), [&](auto& m) { return m.status == status; }));
+  };
+
+  crow::json::wvalue j;
+  j["identity"] = to_json(vault.identity(s));
+  j["integrity_ok"] = integrity_ok;
+  j["audit_entries_checked"] = static_cast<std::int64_t>(audit.size());
+
+  crow::json::wvalue::list recent_records, recent_rx, activity;
+  for (std::size_t i = 0; i < records.size() && i < 5; ++i) recent_records.push_back(to_json(records[i]));
+  for (std::size_t i = 0; i < rxs.size() && i < 5; ++i) recent_rx.push_back(to_json(rxs[i]));
+
+  crow::json::wvalue stats;
+  if (s.role == "doctor") {
+    std::set<std::string> my_patients;
+    for (const auto& r : records) my_patients.insert(r.patient);
+    for (const auto& m : rxs) my_patients.insert(m.patient);
+    stats["patients_treated"] = static_cast<std::int64_t>(my_patients.size());
+    stats["registered_patients"] = static_cast<std::int64_t>(vault.patients(s).size());
+    stats["records_written"] = static_cast<std::int64_t>(records.size());
+    stats["rx_active"] = count_status("active");
+    stats["rx_dispensed"] = count_status("dispensed");
+    stats["rx_total"] = static_cast<std::int64_t>(rxs.size());
+    // The doctor's own recent actions.
+    for (auto it = audit.rbegin(); it != audit.rend() && activity.size() < 8; ++it)
+      if (it->actor == s.username) activity.push_back(to_json(*it));
+  } else {
+    std::set<std::string> care_team;
+    for (const auto& r : records) care_team.insert(r.author);
+    for (const auto& m : rxs) care_team.insert(m.author);
+    crow::json::wvalue::list team;
+    for (const auto& d : care_team) team.push_back(crow::json::wvalue(d));
+    j["care_team"] = std::move(team);
+
+    // "Who accessed my data": actions by anyone else on this patient's records.
+    std::int64_t by_others = 0;
+    for (auto it = audit.rbegin(); it != audit.rend(); ++it) {
+      if (it->actor == s.username || !it->record_id) continue;
+      ++by_others;
+      if (activity.size() < 8) activity.push_back(to_json(*it));
+    }
+    stats["records"] = static_cast<std::int64_t>(records.size());
+    stats["rx_active"] = count_status("active");
+    stats["rx_total"] = static_cast<std::int64_t>(rxs.size());
+    stats["accesses_by_others"] = by_others;
+  }
+  j["stats"] = std::move(stats);
+  j["recent_records"] = std::move(recent_records);
+  j["recent_prescriptions"] = std::move(recent_rx);
+  j["activity"] = std::move(activity);
+  return j;
+}
+
 }  // namespace
 
 int main() {
@@ -134,10 +296,29 @@ int main() {
   const fs::path data_dir = env_or("SENTINEL_DATA_DIR", "data");
   const fs::path web_dir = env_or("SENTINEL_WEB_DIR", SENTINEL_DEFAULT_WEB_DIR);
   const auto idle = std::chrono::seconds(std::stoi(env_or("SENTINEL_IDLE_TIMEOUT", "900")));
+  const std::string base_url = "http://127.0.0.1:" + std::to_string(port);
+
+  std::string clinic_pass = env_or("SENTINEL_CLINIC_PASSPHRASE", "");
+  if (clinic_pass.empty()) {
+    std::cerr << "warning: SENTINEL_CLINIC_PASSPHRASE not set; using the built-in development passphrase\n";
+    clinic_pass = kDevClinicPassphrase;
+  }
+
+  std::optional<ClinicAuthority> authority;
+  try {
+    authority.emplace(data_dir / "authority",
+                      SecureBuffer(reinterpret_cast<const std::uint8_t*>(clinic_pass.data()), clinic_pass.size()));
+  } catch (const std::exception& e) {
+    std::cerr << e.what() << "\n";
+    return 1;
+  }
+  sodium_memzero(clinic_pass.data(), clinic_pass.size());
 
   Storage db(data_dir / "sentinel.db");
   SessionManager sessions(idle);
-  Vault vault(db, sessions, data_dir / "keys");
+  Vault vault(db, sessions, *authority, data_dir / "keys");
+  PrescriptionService prescriptions(vault, base_url);
+  AttackLab lab(vault, prescriptions);
 
   crow::App<LocalOnly> app;
   app.get_middleware<LocalOnly>().allowed_a = "127.0.0.1:" + std::to_string(port);
@@ -164,8 +345,8 @@ int main() {
   CROW_ROUTE(app, "/api/register").methods(crow::HTTPMethod::Post)([&](const crow::request& req) {
     return guarded([&] {
       auto body = parse_body(req);
-      std::string username = str_field(body, "username");
-      vault.register_user(username, str_field(body, "role"), secure_field(body, "passphrase"));
+      std::string username = str_field(body, "username", 64);
+      vault.register_user(username, str_field(body, "role", 16), secure_field(body, "passphrase"));
       crow::json::wvalue j;
       j["username"] = username;
       return json_response(201, j);
@@ -175,12 +356,10 @@ int main() {
   CROW_ROUTE(app, "/api/login").methods(crow::HTTPMethod::Post)([&](const crow::request& req) {
     return guarded([&] {
       auto body = parse_body(req);
-      std::string token = vault.login(str_field(body, "username"), secure_field(body, "passphrase"));
+      std::string token = vault.login(str_field(body, "username", 64), secure_field(body, "passphrase"));
       auto s = vault.require_session(token);
-      crow::json::wvalue j;
+      crow::json::wvalue j = to_json(vault.identity(*s));
       j["token"] = token;
-      j["username"] = s->username;
-      j["role"] = s->role;
       j["idle_timeout_s"] = static_cast<std::int64_t>(idle.count());
       return json_response(200, j);
     });
@@ -196,7 +375,14 @@ int main() {
   CROW_ROUTE(app, "/api/me")([&](const crow::request& req) {
     return guarded([&] {
       auto s = vault.require_session(bearer_token(req));
-      return json_response(200, crow::json::wvalue{{"username", s->username}, {"role", s->role}});
+      return json_response(200, to_json(vault.identity(*s)));
+    });
+  });
+
+  CROW_ROUTE(app, "/api/dashboard")([&](const crow::request& req) {
+    return guarded([&] {
+      auto s = vault.require_session(bearer_token(req));
+      return json_response(200, build_dashboard(vault, prescriptions, *s));
     });
   });
 
@@ -220,7 +406,7 @@ int main() {
               throw VaultError(400, "missing object field 'record'");
             // Re-serialise so only well-formed JSON is ever encrypted.
             std::string plaintext = crow::json::wvalue(body["record"]).dump();
-            std::int64_t id = vault.create_record(*s, str_field(body, "patient"), plaintext);
+            std::int64_t id = vault.create_record(*s, str_field(body, "patient", 64), plaintext);
             return json_response(201, crow::json::wvalue{{"id", id}});
           }
           crow::json::wvalue::list list;
@@ -235,9 +421,9 @@ int main() {
       OpenedRecord r = vault.open_record(*s, id);
       crow::json::wvalue j;
       j["meta"] = to_json(r.meta);
-      j["signature"] = to_json(r.signature);
-      if (!r.signature.ok()) {
-        j["error"] = "signature verification failed: record has been tampered with, access denied";
+      j["signature"] = to_json(r.check);
+      if (!r.check.ok()) {
+        j["error"] = "verification failed: record has been tampered with or is not genuinely signed; access denied";
         return json_response(409, j);
       }
       j["record"] = crow::json::load(r.plaintext);
@@ -250,31 +436,133 @@ int main() {
         return guarded([&] {
           auto s = vault.require_session(bearer_token(req));
           VerifyReport r = vault.verify_record(*s, id);
-          return json_response(200, crow::json::wvalue{{"meta", to_json(r.meta)}, {"signature", to_json(r.signature)}});
+          return json_response(200, crow::json::wvalue{{"meta", to_json(r.meta)}, {"signature", to_json(r.check)}});
         });
       });
+
+  // ---- Prescriptions -------------------------------------------------------------------
+  CROW_ROUTE(app, "/api/prescriptions").methods(crow::HTTPMethod::Get, crow::HTTPMethod::Post)(
+      [&](const crow::request& req) {
+        return guarded([&] {
+          auto s = vault.require_session(bearer_token(req));
+          if (req.method == crow::HTTPMethod::Post) {
+            auto body = parse_body(req);
+            std::int64_t id = prescriptions.issue(*s, str_field(body, "patient", 64), prescription_content(body),
+                                                  static_cast<int>(int_field(body, "valid_days", 30)));
+            return json_response(201, crow::json::wvalue{{"id", id}});
+          }
+          crow::json::wvalue::list list;
+          for (auto& m : prescriptions.list(*s)) list.push_back(to_json(m));
+          return json_response(200, crow::json::wvalue{{"prescriptions", std::move(list)}});
+        });
+      });
+
+  CROW_ROUTE(app, "/api/prescriptions/<int>")([&](const crow::request& req, std::int64_t id) {
+    return guarded([&] {
+      auto s = vault.require_session(bearer_token(req));
+      RxView v = prescriptions.open(*s, id);
+      crow::json::wvalue j;
+      j["meta"] = to_json(v.meta);
+      j["signature"] = to_json(v.check);
+      j["doctor_fingerprint"] = v.doctor_fingerprint;
+      j["authority_fingerprint"] = vault.authority().fingerprint();
+      if (!v.check.ok()) {
+        j["error"] = "verification failed: prescription has been tampered with; access denied";
+        return json_response(409, j);
+      }
+      j["content"] = crow::json::load(v.content_json);
+      j["pharmacy_code"] = v.pharmacy_code;
+      j["verify_url"] = v.verify_url;
+      j["qr_svg"] = v.qr_svg;
+      return json_response(200, j);
+    });
+  });
+
+  CROW_ROUTE(app, "/api/prescriptions/<int>/revoke").methods(crow::HTTPMethod::Post)(
+      [&](const crow::request& req, std::int64_t id) {
+        return guarded([&] {
+          auto s = vault.require_session(bearer_token(req));
+          prescriptions.revoke(*s, id);
+          return json_response(200, crow::json::wvalue{{"ok", true}});
+        });
+      });
+
+  // Public pharmacy endpoints: no session; the code from the QR is the capability.
+  CROW_ROUTE(app, "/api/rx/verify").methods(crow::HTTPMethod::Post)([&](const crow::request& req) {
+    return guarded([&] {
+      auto body = parse_body(req);
+      return json_response(200, to_json(prescriptions.verify_code(str_field(body, "code", 512))));
+    });
+  });
+
+  CROW_ROUTE(app, "/api/rx/dispense").methods(crow::HTTPMethod::Post)([&](const crow::request& req) {
+    return guarded([&] {
+      auto body = parse_body(req);
+      return json_response(200, to_json(prescriptions.dispense(str_field(body, "code", 512))));
+    });
+  });
 
   // ---- Audit ---------------------------------------------------------------------------
   CROW_ROUTE(app, "/api/audit")([&](const crow::request& req) {
     return guarded([&] {
       auto s = vault.require_session(bearer_token(req));
       crow::json::wvalue::list list;
-      for (auto& e : vault.audit(*s)) {
-        crow::json::wvalue j;
-        j["id"] = e.id;
-        j["ts"] = e.ts;
-        j["actor"] = e.actor;
-        j["action"] = e.action;
-        if (e.record_id) j["record_id"] = *e.record_id;
-        j["detail"] = e.detail;
-        j["entry_hash"] = e.entry_hash_hex;
-        j["chain_ok"] = e.chain_ok;
-        j["signature"] = to_json(e.signature);
-        list.push_back(std::move(j));
-      }
+      for (auto& e : vault.audit(*s)) list.push_back(to_json(e));
       return json_response(200, crow::json::wvalue{{"entries", std::move(list)}});
     });
   });
+
+  // ---- Attack Lab --------------------------------------------------------------------------
+  CROW_ROUTE(app, "/api/lab/scenarios")([&](const crow::request& req) {
+    return guarded([&] {
+      vault.require_session(bearer_token(req));
+      crow::json::wvalue::list list;
+      for (const auto& sc : AttackLab::scenarios()) {
+        list.push_back(crow::json::wvalue{{"id", sc.id},
+                                          {"title", sc.title},
+                                          {"target", sc.target},
+                                          {"threat", sc.threat},
+                                          {"goal", sc.goal}});
+      }
+      return json_response(200, crow::json::wvalue{{"scenarios", std::move(list)}});
+    });
+  });
+
+  CROW_ROUTE(app, "/api/lab/run").methods(crow::HTTPMethod::Post)([&](const crow::request& req) {
+    return guarded([&] {
+      auto s = vault.require_session(bearer_token(req));
+      auto body = parse_body(req);
+      LabParams p;
+      p.target_id = int_field(body, "target_id", 0);
+      p.year = static_cast<int>(int_field(body, "year", 2026));
+      p.qday = static_cast<int>(int_field(body, "qday", 2035));
+      LabResult r = lab.run(*s, str_field(body, "scenario", 64), p);
+
+      crow::json::wvalue::list steps;
+      for (const auto& st : r.steps) {
+        crow::json::wvalue step{{"actor", st.actor}, {"text", st.text}};
+        if (st.passed) step["passed"] = *st.passed;
+        steps.push_back(std::move(step));
+      }
+      return json_response(200, crow::json::wvalue{{"scenario", r.scenario},
+                                                   {"title", r.title},
+                                                   {"steps", std::move(steps)},
+                                                   {"attack_succeeded", r.attack_succeeded},
+                                                   {"verdict", r.verdict},
+                                                   {"classical_succeeds", r.classical_succeeds},
+                                                   {"classical_note", r.classical_note},
+                                                   {"leaked_preview", r.leaked_preview}});
+    });
+  });
+
+  // Live mode: really corrupts (and on a second call restores) one stored ciphertext bit.
+  CROW_ROUTE(app, "/api/demo/tamper/<int>").methods(crow::HTTPMethod::Post)(
+      [&](const crow::request& req, std::int64_t id) {
+        return guarded([&] {
+          auto s = vault.require_session(bearer_token(req));
+          return json_response(200, crow::json::wvalue{{"flipped", vault.toggle_tamper(*s, id)}});
+        });
+      });
 
   // ---- Benchmark -------------------------------------------------------------------------
   CROW_ROUTE(app, "/api/benchmark")([&](const crow::request& req) {
@@ -298,30 +586,8 @@ int main() {
     });
   });
 
-  // ---- Demos -------------------------------------------------------------------------------
-  CROW_ROUTE(app, "/api/demo/tamper/<int>").methods(crow::HTTPMethod::Post)(
-      [&](const crow::request& req, std::int64_t id) {
-        return guarded([&] {
-          auto s = vault.require_session(bearer_token(req));
-          return json_response(200, crow::json::wvalue{{"flipped", vault.toggle_tamper(*s, id)}});
-        });
-      });
-
-  CROW_ROUTE(app, "/api/demo/hndl/<int>").methods(crow::HTTPMethod::Post)(
-      [&](const crow::request& req, std::int64_t id) {
-        return guarded([&] {
-          auto s = vault.require_session(bearer_token(req));
-          HndlReport r = vault.harvest_now_decrypt_later(*s, id);
-          return json_response(200, crow::json::wvalue{
-                                        {"harvested_bytes", static_cast<std::uint64_t>(r.harvested_bytes)},
-                                        {"hybrid_attack_succeeded", r.hybrid_attack_succeeded},
-                                        {"classical_attack_succeeded", r.classical_attack_succeeded},
-                                        {"classical_leak_preview", r.classical_leak_preview}});
-        });
-      });
-
-  std::cout << "SentinelHealth listening on http://127.0.0.1:" << port << "  (data: " << fs::absolute(data_dir)
-            << ")\n";
+  std::cout << "SentinelHealth listening on " << base_url << "  (data: " << fs::absolute(data_dir) << ")\n"
+            << "Clinic Authority fingerprint: " << authority->fingerprint() << "\n";
   app.bindaddr("127.0.0.1").port(static_cast<std::uint16_t>(port)).multithreaded().run();
   return 0;
 }

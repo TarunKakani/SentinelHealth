@@ -5,8 +5,9 @@
   "description": "Hybrid classical + post-quantum health record vault",
   "dependencies": [
     "crow",
-    "libsodium",
     "liboqs",
+    "libsodium",
+    "nayuki-qr-code-generator",
     "sqlite3"
   ],
   "builtin-baseline": "664933b8d385dfc01f4e0cdff4c7c74e71f6a740"

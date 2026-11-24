@@ -20,6 +20,7 @@ find_package(Crow CONFIG REQUIRED)
 find_package(unofficial-sodium CONFIG REQUIRED)
 find_package(unofficial-sqlite3 CONFIG REQUIRED)
 find_package(liboqs CONFIG REQUIRED)
+find_package(unofficial-nayuki-qr-code-generator CONFIG REQUIRED)
 
 # liboqs-cpp is the official header-only C++ wrapper for liboqs. It is not in
 # the vcpkg registry, so it is fetched at a pinned commit.
@@ -33,16 +34,21 @@ FetchContent_MakeAvailable(liboqs_cpp)
 # --- Core library: crypto, storage, sessions, vault logic --------------------
 add_library(sentinel_core
   src/crypto.cpp
+  src/protocol.cpp
+  src/clinic_authority.cpp
   src/storage.cpp
   src/session.cpp
   src/vault.cpp
+  src/prescriptions.cpp
+  src/attack_lab.cpp
   src/benchmark.cpp)
 target_include_directories(sentinel_core
   PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
   PRIVATE ${liboqs_cpp_SOURCE_DIR}/include)
 target_link_libraries(sentinel_core
   PUBLIC  unofficial-sodium::sodium
-  PRIVATE unofficial::sqlite3::sqlite3 OQS::oqs)
+  PRIVATE unofficial::sqlite3::sqlite3 OQS::oqs
+          unofficial::nayuki-qr-code-generator::nayuki-qr-code-generator)
 target_compile_definitions(sentinel_core PRIVATE LIBOQS_CPP_VERSION="0.12.0")
 target_compile_options(sentinel_core PRIVATE -Wall -Wextra -Wpedantic)
 

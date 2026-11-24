@@ -132,6 +132,8 @@ std::optional<Bytes> aead_decrypt(const SecureBuffer& key, const Bytes& nonce,
 
 Bytes blake2b_256(const Bytes& data);
 std::string to_hex(const Bytes& data);
+std::string to_base64url(const std::uint8_t* data, std::size_t size);
+std::optional<Bytes> from_base64url(std::string_view text);
 
 // ---- Encrypted private key files (Argon2id + XChaCha20-Poly1305) ---------------
 void save_key_file(const std::filesystem::path& path, std::string_view username,

@@ -8,23 +8,29 @@
   <script src="app.js" defer></script>
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
+  <header class="topbar no-print">
+    <a class="brand" href="#/dashboard">
       <span class="logo" aria-hidden="true">◈</span>
       <span>SentinelHealth</span>
-      <span class="tag">hybrid post-quantum vault</span>
-    </div>
+      <span class="tag">quantum-safe health records</span>
+    </a>
     <div id="whoami" class="whoami hidden">
       <span id="who-name"></span>
       <span id="who-role" class="pill"></span>
-      <button id="logout-btn" class="ghost">Log out</button>
+      <button id="logout-btn" class="ghost small">Log out</button>
     </div>
   </header>
 
-  <div id="toast" class="toast hidden" role="status"></div>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <!-- ===== Auth ===== -->
   <main id="auth-view" class="auth">
+    <section class="auth-intro">
+      <h1>Medical records that stay private after the quantum computer arrives.</h1>
+      <p>Every record and prescription is encrypted with X25519 + ML-KEM-768 and signed with Ed25519 + ML-DSA-65.
+        Breaking one algorithm family is not enough.</p>
+      <p class="hint">Pharmacist? <a href="verify.html">Verify a prescription</a> without an account.</p>
+    </section>
     <section class="card">
       <h2>Log in</h2>
       <form id="login-form">
@@ -45,68 +51,16 @@
         </label>
         <label>Passphrase <input name="passphrase" type="password" autocomplete="new-password" minlength="10" required></label>
         <button type="submit">Create account &amp; keys</button>
-        <p class="hint">The server generates your X25519, ML-KEM-768, Ed25519 and ML-DSA-65 keys and stores
-          the private halves encrypted under your passphrase (Argon2id). They never reach the browser.</p>
+        <p class="hint">The server generates your hybrid keys, has the Clinic Authority certify them, and stores the
+          private halves encrypted under your passphrase (Argon2id). They never reach the browser.</p>
       </form>
     </section>
   </main>
 
   <!-- ===== App ===== -->
-  <main id="app-view" class="hidden">
-    <nav class="tabs" role="tablist">
-      <button data-tab="records" class="active">Records</button>
-      <button data-tab="new" class="doctor-only">New record</button>
-      <button data-tab="audit">Audit log</button>
-      <button data-tab="benchmark">Benchmark</button>
-    </nav>
-
-    <section id="tab-records" class="tab">
-      <div class="row-between">
-        <h2>Records</h2>
-        <button id="refresh-records" class="ghost">Refresh</button>
-      </div>
-      <p class="hint">The list shows ciphertext metadata only. Opening a record checks both signatures first, then decrypts it.</p>
-      <div class="table-wrap"><table class="data">
-        <thead><tr><th>#</th><th>Patient</th><th>Author</th><th>Created</th><th>Ciphertext</th><th></th></tr></thead>
-        <tbody id="records-body"></tbody>
-      </table></div>
-      <div id="record-detail" class="card hidden"></div>
-    </section>
-
-    <section id="tab-new" class="tab hidden">
-      <h2>New record</h2>
-      <form id="record-form" class="card wide">
-        <label>Patient <select name="patient" id="patient-select" required></select></label>
-        <label>Title <input name="title" maxlength="200" required></label>
-        <label>Diagnosis <input name="diagnosis" maxlength="500"></label>
-        <label>Medications <input name="medications" maxlength="500"></label>
-        <label>Notes <textarea name="notes" rows="5" maxlength="10000"></textarea></label>
-        <button type="submit">Encrypt, sign &amp; store</button>
-      </form>
-    </section>
-
-    <section id="tab-audit" class="tab hidden">
-      <div class="row-between">
-        <h2>Audit log</h2>
-        <button id="refresh-audit" class="ghost">Refresh</button>
-      </div>
-      <p class="hint">Append-only and hash-chained; every entry carries the actor's Ed25519 + ML-DSA signature.</p>
-      <div class="table-wrap"><table class="data">
-        <thead><tr><th>#</th><th>Time</th><th>Actor</th><th>Action</th><th>Record</th><th>Detail</th><th>Chain</th><th>Signature</th></tr></thead>
-        <tbody id="audit-body"></tbody>
-      </table></div>
-    </section>
-
-    <section id="tab-benchmark" class="tab hidden">
-      <div class="row-between">
-        <h2>Hybrid vs classical</h2>
-        <form id="bench-form" class="inline">
-          <label>Iterations <input name="iterations" type="number" min="1" max="500" value="50"></label>
-          <button type="submit">Run benchmark</button>
-        </form>
-      </div>
-      <div id="bench-out"></div>
-    </section>
-  </main>
+  <div id="app-view" class="shell hidden">
+    <nav id="sidebar" class="sidebar no-print" aria-label="Main"></nav>
+    <main id="view" class="content"></main>
+  </div>
 </body>
 </html>

@@ -3,20 +3,24 @@
 // sessionStorage so a doctor and a patient can be logged in in separate tabs.
 "use strict";
 
-const $ = (sel) => document.querySelector(sel);
+const $ = (sel, root = document) => root.querySelector(sel);
 
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === null || v === false) continue;
     if (k === "class") node.className = v;
     else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
-    else node.setAttribute(k, v);
+    else node.setAttribute(k, v === true ? "" : v);
   }
-  for (const c of children) node.append(c instanceof Node ? c : document.createTextNode(String(c ?? "")));
+  for (const c of children.flat(Infinity)) {
+    if (c === undefined || c === null || c === false) continue;
+    node.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
   return node;
 }
 
-// ---- API -----------------------------------------------------------------------
+// ---- API ---------------------------------------------------------------------------
 
 const auth = {
   get token() { try { return sessionStorage.getItem("sh_token"); } catch { return null; } },
@@ -27,7 +31,13 @@ async function api(path, { method = "GET", body } = {}) {
   const headers = {};
   if (auth.token) headers.Authorization = `Bearer ${auth.token}`;
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  const res = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  let res;
+  try {
+    res = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  } catch {
+    toast("Cannot reach the SentinelHealth server.", true);
+    return { ok: false, status: 0, data: {} };
+  }
   let data = {};
   try { data = await res.json(); } catch {}
   if (res.status === 401 && path !== "/api/login") showAuth("Session expired, please log in again.");
@@ -40,17 +50,74 @@ function toast(msg, bad = false) {
   t.textContent = msg;
   t.className = bad ? "toast bad" : "toast";
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.add("hidden"), 4000);
+  toastTimer = setTimeout(() => t.classList.add("hidden"), 4500);
 }
 
-const fmtTime = (ts) => new Date(ts * 1000).toLocaleString();
-const fmtBytes = (n) => (n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`);
-const sigPill = (s) => el("span", { class: s.valid ? "pill ok" : "pill bad" },
-  s.valid ? "valid" : `FAIL (Ed25519 ${s.ed25519 ? "ok" : "✗"}, ML-DSA ${s.ml_dsa ? "ok" : "✗"})`);
+// ---- Formatting -----------------------------------------------------------------------
 
-// ---- Views -----------------------------------------------------------------------
+const fmtTime = (ts) => new Date(ts * 1000).toLocaleString();
+const fmtDate = (ts) => new Date(ts * 1000).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+const fmtBytes = (n) => (n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`);
+function fmtAgo(ts) {
+  const s = Math.max(0, Date.now() / 1000 - ts);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  return fmtDate(ts);
+}
+
+const ACTIONS = {
+  login: "logged in", logout: "logged out",
+  record_created: "created a record", record_opened: "opened a record", record_verified: "verified a record",
+  tamper_detected: "hit a failed verification", tamper_simulated: "corrupted a stored record (live demo)",
+  access_denied: "was denied access", rx_issued: "issued a prescription", rx_opened: "opened a prescription",
+  rx_revoked: "revoked a prescription", attack_lab: "ran an Attack Lab scenario",
+};
+
+const pill = (text, kind = "") => el("span", { class: `pill ${kind}` }, text);
+const RX_STATUS = { active: "ok", dispensed: "info", revoked: "bad", expired: "warn" };
+const statusPill = (s) => pill(s, RX_STATUS[s] || "");
+
+function checkPills(sig) {
+  const mark = (ok, label) => pill(`${label} ${ok ? "✓" : "✗"}`, ok ? "ok" : "bad");
+  return el("span", { class: "pill-row" },
+    sig.certificate !== undefined ? mark(sig.certificate, "Certificate") : null,
+    mark(sig.ed25519, "Ed25519"), mark(sig.ml_dsa, "ML-DSA-65"));
+}
+
+function svgNode(markup) {
+  const doc = new DOMParser().parseFromString(markup, "image/svg+xml");
+  return document.importNode(doc.documentElement, true);
+}
+
+// ---- Shell / routing ---------------------------------------------------------------------
 
 let me = null;
+let renderSeq = 0;
+
+const NAV = {
+  doctor: [
+    ["dashboard", "Dashboard", "◧"], ["records", "Records", "▤"], ["new-record", "New record", "+"],
+    ["prescriptions", "Prescriptions", "℞"], ["lab", "Attack Lab", "⚔"], ["audit", "Audit log", "☰"],
+    ["benchmark", "Benchmark", "⏱"],
+  ],
+  patient: [
+    ["dashboard", "Dashboard", "◧"], ["records", "My records", "▤"], ["prescriptions", "My prescriptions", "℞"],
+    ["lab", "Attack Lab", "⚔"], ["audit", "Access history", "☰"], ["benchmark", "Benchmark", "⏱"],
+  ],
+};
+
+const ROUTES = {
+  dashboard: renderDashboard,
+  records: renderRecords,
+  "new-record": renderNewRecord,
+  prescriptions: renderPrescriptions,
+  "new-rx": renderNewRx,
+  rx: renderRxDetail,
+  lab: renderLab,
+  audit: renderAudit,
+  benchmark: renderBenchmark,
+};
 
 function showAuth(msg) {
   auth.token = null;
@@ -68,140 +135,516 @@ function showApp(user) {
   $("#auth-view").classList.add("hidden");
   $("#whoami").classList.remove("hidden");
   $("#app-view").classList.remove("hidden");
-  document.querySelectorAll(".doctor-only").forEach((n) => n.classList.toggle("hidden", user.role !== "doctor"));
-  selectTab("records");
+  $("#sidebar").replaceChildren(...NAV[user.role].map(([route, label, icon]) =>
+    el("a", { href: `#/${route}`, "data-route": route }, el("span", { class: "nav-icon", "aria-hidden": "true" }, icon), label)));
+  if (!location.hash || location.hash === "#/") location.hash = "#/dashboard";
+  else route();
 }
 
-function selectTab(name) {
-  document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
-  document.querySelectorAll(".tab").forEach((s) => s.classList.toggle("hidden", s.id !== `tab-${name}`));
-  if (name === "records") loadRecords();
-  if (name === "new") loadPatients();
-  if (name === "audit") loadAudit();
+async function route() {
+  if (!me) return;
+  const [name = "dashboard", arg] = location.hash.replace(/^#\/?/, "").split("/");
+  const render = ROUTES[name] || renderDashboard;
+  const active = name === "rx" || name === "new-rx" ? "prescriptions" : name;
+  document.querySelectorAll("#sidebar a").forEach((a) => a.classList.toggle("active", a.dataset.route === active));
+
+  const seq = ++renderSeq;
+  const view = $("#view");
+  view.replaceChildren(el("p", { class: "hint" }, "Loading…"));
+  const nodes = await render(arg);
+  if (seq === renderSeq) {  // ignore stale renders after fast navigation
+    view.replaceChildren(...[nodes].flat(Infinity).filter(Boolean));
+    window.scrollTo(0, 0);
+  }
 }
 
-// ---- Records -----------------------------------------------------------------------
+const pageHeader = (title, subtitle, ...actions) =>
+  el("div", { class: "page-header" },
+    el("div", {}, el("h1", {}, title), subtitle ? el("p", { class: "hint" }, subtitle) : null),
+    actions.length ? el("div", { class: "actions" }, ...actions) : null);
 
-async function loadRecords() {
+const panel = (title, body, action) =>
+  el("section", { class: "card panel" },
+    el("div", { class: "panel-head" }, el("h2", {}, title), action || null), body);
+
+const stat = (label, value, hint, kind = "") =>
+  el("div", { class: `stat ${kind}` }, el("div", { class: "stat-value" }, value), el("div", { class: "stat-label" }, label),
+    hint ? el("div", { class: "stat-hint" }, hint) : null);
+
+const linkButton = (href, text, cls = "") => el("a", { class: `button ${cls}`, href }, text);
+const empty = (text) => el("p", { class: "empty" }, text);
+
+// ---- Dashboard ------------------------------------------------------------------------------
+
+async function renderDashboard() {
+  const { ok, data } = await api("/api/dashboard");
+  if (!ok) return empty(data.error || "Could not load the dashboard.");
+  return me.role === "doctor" ? doctorDashboard(data) : patientDashboard(data);
+}
+
+function securityCard(d) {
+  const id = d.identity;
+  return panel("Your security", el("div", { class: "security" },
+    el("div", { class: "sec-row" }, pill(id.certified ? "Certified ✓" : "NOT certified", id.certified ? "ok" : "bad"),
+      el("span", {}, "Your keys are certified by the Clinic Authority")),
+    el("div", { class: "sec-row" }, pill(d.integrity_ok ? "Intact ✓" : "BROKEN", d.integrity_ok ? "ok" : "bad"),
+      el("span", {}, `Audit trail: ${d.audit_entries_checked} entries hash-chained and signature-checked`)),
+    el("dl", { class: "fields compact" },
+      el("dt", {}, "Your key fingerprint"), el("dd", { class: "mono" }, id.fingerprint),
+      el("dt", {}, "Clinic Authority"), el("dd", { class: "mono" }, id.authority_fingerprint),
+      el("dt", {}, "Algorithms"), el("dd", {}, "X25519 + ML-KEM-768 · Ed25519 + ML-DSA-65"))));
+}
+
+function activityList(items, emptyText) {
+  if (!items.length) return empty(emptyText);
+  return el("ul", { class: "activity" }, items.map((e) =>
+    el("li", {},
+      el("span", { class: `dot ${e.signature.valid && e.chain_ok ? "ok" : "bad"}` }),
+      el("div", {},
+        el("div", {}, el("strong", {}, e.actor), " ", ACTIONS[e.action] || e.action,
+          e.record_id != null ? el("span", {}, " ", el("a", { href: "#/records" }, `#${e.record_id}`)) : null),
+        e.detail ? el("div", { class: "hint" }, e.detail) : null),
+      el("span", { class: "hint nowrap" }, fmtAgo(e.ts)))));
+}
+
+function recordsMini(records, who) {
+  if (!records.length) return empty("No records yet.");
+  return el("ul", { class: "mini-list" }, records.map((r) =>
+    el("li", {}, el("span", {}, `#${r.id} · `, who === "doctor" ? r.patient : `by ${r.author}`),
+      el("span", { class: "hint" }, fmtDate(r.created_at)))));
+}
+
+function rxMini(rxs, who) {
+  if (!rxs.length) return empty("No prescriptions yet.");
+  return el("ul", { class: "mini-list" }, rxs.map((m) =>
+    el("li", {}, el("a", { href: `#/rx/${m.id}` }, m.rx_code),
+      el("span", { class: "hint" }, who === "doctor" ? m.patient : `by ${m.author}`), statusPill(m.status))));
+}
+
+function doctorDashboard(d) {
+  const s = d.stats;
+  return [
+    pageHeader(`Welcome, ${d.identity.username}`, "Your practice at a glance.",
+      linkButton("#/new-record", "New record"), linkButton("#/new-rx", "Issue prescription", "ghost")),
+    el("div", { class: "stats" },
+      stat("Patients treated", s.patients_treated, `${s.registered_patients} registered`),
+      stat("Records written", s.records_written, "encrypted & dual-signed"),
+      stat("Active prescriptions", s.rx_active, `${s.rx_total} issued in total`, "accent"),
+      stat("Dispensed", s.rx_dispensed, "verified by a pharmacy")),
+    el("div", { class: "grid-2" },
+      panel("Recent records", recordsMini(d.recent_records, "doctor"), linkButton("#/records", "All", "ghost small")),
+      panel("Recent prescriptions", rxMini(d.recent_prescriptions, "doctor"), linkButton("#/prescriptions", "All", "ghost small")),
+      panel("Your recent activity", activityList(d.activity, "Nothing yet.")),
+      securityCard(d)),
+  ];
+}
+
+function patientDashboard(d) {
+  const s = d.stats;
+  const active = d.recent_prescriptions.filter((m) => m.status === "active");
+  return [
+    pageHeader(`Hello, ${d.identity.username}`, "Your health records, who has seen them, and your prescriptions."),
+    el("div", { class: "stats" },
+      stat("Medical records", s.records, "only you and your doctor can read them"),
+      stat("Active prescriptions", s.rx_active, `${s.rx_total} in total`, "accent"),
+      stat("Care team", d.care_team.length, d.care_team.join(", ") || "no doctors yet"),
+      stat("Accesses by others", s.accesses_by_others, "every one is signed and logged")),
+    active.length ? el("section", { class: "card panel highlight" },
+      el("div", { class: "panel-head" }, el("h2", {}, "Ready to collect"), linkButton("#/prescriptions", "All prescriptions", "ghost small")),
+      el("div", { class: "rx-chips" }, active.map((m) =>
+        el("a", { class: "rx-chip", href: `#/rx/${m.id}` },
+          el("strong", {}, m.rx_code), el("span", { class: "hint" }, `from ${m.author} · valid until ${fmtDate(m.expires_at)}`),
+          el("span", { class: "chip-cta" }, "Show QR →"))))) : null,
+    el("div", { class: "grid-2" },
+      panel("Who accessed my data", activityList(d.activity, "Nobody else has accessed your records yet."),
+        linkButton("#/audit", "Full history", "ghost small")),
+      panel("My records", recordsMini(d.recent_records, "patient"), linkButton("#/records", "All", "ghost small")),
+      securityCard(d)),
+  ];
+}
+
+// ---- Records -----------------------------------------------------------------------------------
+
+async function renderRecords() {
   const { ok, data } = await api("/api/records");
-  const body = $("#records-body");
-  body.replaceChildren();
-  if (!ok) return;
-  if (!data.records.length) {
-    body.append(el("tr", {}, el("td", { colspan: 6, class: "hint" }, "No records yet.")));
-    return;
-  }
-  for (const r of data.records) {
-    body.append(el("tr", {},
-      el("td", {}, r.id),
-      el("td", {}, r.patient),
-      el("td", {}, r.author),
-      el("td", {}, fmtTime(r.created_at)),
-      el("td", { class: "num" }, fmtBytes(r.ciphertext_bytes)),
-      el("td", { class: "actions" },
-        el("button", { class: "small", onclick: () => openRecord(r.id) }, "Open"),
-        el("button", { class: "small ghost", onclick: () => verifyRecord(r.id) }, "Verify"),
-        el("button", { class: "small ghost", onclick: () => hndlDemo(r.id) }, "HNDL demo"),
-        el("button", { class: "small danger", onclick: () => tamper(r.id) }, "Tamper"))));
-  }
+  if (!ok) return empty(data.error || "Could not load records.");
+  const detail = el("div", { id: "record-detail" });
+  const rows = data.records.map((r) => el("tr", {},
+    el("td", {}, r.id), el("td", {}, r.patient), el("td", {}, r.author), el("td", {}, fmtTime(r.created_at)),
+    el("td", { class: "num" }, fmtBytes(r.ciphertext_bytes)),
+    el("td", { class: "actions" },
+      el("button", { class: "small", onclick: () => openRecord(r.id, detail) }, "Open"),
+      el("button", { class: "small ghost", onclick: () => verifyRecord(r.id, detail) }, "Verify"))));
+  return [
+    pageHeader(me.role === "doctor" ? "Records" : "My records",
+      "The list shows ciphertext metadata only. Opening a record checks the author's certificate and both signatures, then decrypts it.",
+      me.role === "doctor" ? linkButton("#/new-record", "New record") : null),
+    el("div", { class: "table-wrap" }, el("table", { class: "data" },
+      el("thead", {}, el("tr", {}, ["#", "Patient", "Author", "Created", "Ciphertext", ""].map((h) => el("th", {}, h)))),
+      el("tbody", {}, rows.length ? rows : el("tr", {}, el("td", { colspan: 6, class: "hint" }, "No records yet."))))),
+    detail,
+  ];
 }
 
-function showDetail(...children) {
-  const d = $("#record-detail");
-  d.replaceChildren(...children);
-  d.classList.remove("hidden");
-  d.scrollIntoView({ behavior: "smooth", block: "nearest" });
+function showDetail(target, ...children) {
+  target.replaceChildren(el("section", { class: "card detail" }, ...children));
+  target.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
-async function openRecord(id) {
+async function openRecord(id, target) {
   const { ok, status, data } = await api(`/api/records/${id}`);
   if (status === 409) {
-    showDetail(el("h3", {}, `Record #${id}`),
-      el("div", { class: "banner bad" }, "⚠ Signature verification failed. This record was modified after signing, so access is denied."),
-      el("p", {}, "Ed25519: ", data.signature.ed25519 ? "ok" : "FAILED", " · ML-DSA-65: ", data.signature.ml_dsa ? "ok" : "FAILED"));
-    return;
+    return showDetail(target, el("h2", {}, `Record #${id}`),
+      el("div", { class: "banner bad" }, "⚠ Verification failed. This record was modified after signing, or is not signed by a certified doctor. Access denied."),
+      checkPills(data.signature));
   }
   if (!ok) return toast(data.error || "Could not open record", true);
   const rec = data.record || {};
-  const fields = el("dl", { class: "fields" });
-  for (const [k, label] of [["title", "Title"], ["diagnosis", "Diagnosis"], ["medications", "Medications"], ["notes", "Notes"]]) {
-    fields.append(el("dt", {}, label), el("dd", {}, rec[k] || "—"));
-  }
-  showDetail(el("h3", {}, `Record #${id}`),
-    el("div", { class: "banner ok" }, "✓ Both signatures verified (Ed25519 + ML-DSA-65), then decrypted."),
-    fields,
-    el("p", { class: "hint" }, `Patient ${data.meta.patient} · written by ${data.meta.author} · ${fmtTime(data.meta.created_at)}`));
+  showDetail(target, el("h2", {}, rec.title || `Record #${id}`),
+    el("div", { class: "banner ok" }, "✓ Certificate and both signatures verified, then decrypted."),
+    el("dl", { class: "fields" }, [["diagnosis", "Diagnosis"], ["medications", "Medications"], ["notes", "Notes"]].map(([k, label]) =>
+      [el("dt", {}, label), el("dd", {}, rec[k] || "—")])),
+    el("p", { class: "hint" }, `Patient ${data.meta.patient} · written by ${data.meta.author} · ${fmtTime(data.meta.created_at)}`),
+    checkPills(data.signature));
 }
 
-async function verifyRecord(id) {
+async function verifyRecord(id, target) {
   const { ok, data } = await api(`/api/records/${id}/verify`, { method: "POST" });
   if (!ok) return toast(data.error || "Verify failed", true);
-  showDetail(el("h3", {}, `Verify record #${id}`),
-    el("p", {}, "Ed25519: ", sigPill({ valid: data.signature.ed25519, ed25519: data.signature.ed25519, ml_dsa: true })),
-    el("p", {}, "ML-DSA-65: ", sigPill({ valid: data.signature.ml_dsa, ed25519: true, ml_dsa: data.signature.ml_dsa })),
+  showDetail(target, el("h2", {}, `Verify record #${id}`), checkPills(data.signature),
     el("div", { class: data.signature.valid ? "banner ok" : "banner bad" },
       data.signature.valid ? "Record is authentic and unmodified." : "Record has been tampered with."));
 }
 
-async function tamper(id) {
-  if (!confirm(`Simulate an attacker flipping one bit of record #${id}'s ciphertext in the database?\n(Press again later to restore it.)`)) return;
-  const { ok, data } = await api(`/api/demo/tamper/${id}`, { method: "POST" });
-  if (!ok) return toast(data.error || "Tamper failed", true);
-  toast(`Record #${id}: one ciphertext bit flipped. Try Open or Verify.`);
-}
-
-async function hndlDemo(id) {
-  const { ok, data } = await api(`/api/demo/hndl/${id}`, { method: "POST" });
-  if (!ok) return toast(data.error || "Demo failed", true);
-  showDetail(el("h3", {}, `Harvest now, decrypt later: record #${id}`),
-    el("ol", {},
-      el("li", {}, `Today an attacker copies ${fmtBytes(data.harvested_bytes)} of ciphertext and key encapsulation.`),
-      el("li", {}, "Years later a quantum computer breaks X25519, so the attacker learns the classical shared secret."),
-      el("li", {}, "Hybrid record: the attacker still needs the ML-KEM-768 secret. Result: ",
-        el("span", { class: data.hybrid_attack_succeeded ? "pill bad" : "pill ok" },
-          data.hybrid_attack_succeeded ? "DECRYPTED" : "still protected")),
-      el("li", {}, "Same record wrapped with X25519 only: ",
-        el("span", { class: data.classical_attack_succeeded ? "pill bad" : "pill ok" },
-          data.classical_attack_succeeded ? "DECRYPTED" : "protected"))),
-    data.classical_attack_succeeded
-      ? el("p", {}, "What leaks in the classical case: ", el("code", { class: "mono" }, data.classical_leak_preview + "…"))
-      : "");
-}
-
-async function loadPatients() {
+async function patientOptions(select) {
   const { ok, data } = await api("/api/patients");
-  const sel = $("#patient-select");
-  sel.replaceChildren();
-  if (!ok) return;
-  if (!data.patients.length) sel.append(el("option", { value: "" }, "No patients registered yet"));
-  for (const p of data.patients) sel.append(el("option", { value: p.username }, p.username));
-}
-
-// ---- Audit ---------------------------------------------------------------------------
-
-async function loadAudit() {
-  const { ok, data } = await api("/api/audit");
-  const body = $("#audit-body");
-  body.replaceChildren();
-  if (!ok) return;
-  for (const e of data.entries.slice().reverse()) {
-    body.append(el("tr", {},
-      el("td", {}, e.id),
-      el("td", {}, fmtTime(e.ts)),
-      el("td", {}, e.actor),
-      el("td", {}, e.action),
-      el("td", {}, e.record_id ?? ""),
-      el("td", {}, e.detail),
-      el("td", {}, el("span", { class: e.chain_ok ? "pill ok" : "pill bad", title: e.entry_hash }, e.chain_ok ? "linked" : "BROKEN")),
-      el("td", {}, sigPill(e.signature))));
+  select.replaceChildren();
+  if (!ok || !data.patients.length) {
+    select.append(el("option", { value: "" }, "No patients registered yet"));
+    return;
   }
+  for (const p of data.patients) select.append(el("option", { value: p.username }, p.username));
 }
 
-// ---- Benchmark -------------------------------------------------------------------------
+async function renderNewRecord() {
+  if (me.role !== "doctor") return empty("Only doctors can add records.");
+  const select = el("select", { name: "patient", required: true });
+  await patientOptions(select);
+  const form = el("form", { class: "card form-card", onsubmit: async (ev) => {
+    ev.preventDefault();
+    const { patient, ...record } = Object.fromEntries(new FormData(form).entries());
+    if (!patient) return toast("Choose a patient", true);
+    const { ok, data } = await api("/api/records", { method: "POST", body: { patient, record } });
+    if (!ok) return toast(data.error || "Could not save record", true);
+    toast(`Record #${data.id} encrypted, signed and stored.`);
+    location.hash = "#/records";
+  } },
+    el("label", {}, "Patient", select),
+    el("label", {}, "Title", el("input", { name: "title", maxlength: 200, required: true })),
+    el("label", {}, "Diagnosis", el("input", { name: "diagnosis", maxlength: 500 })),
+    el("label", {}, "Medications", el("input", { name: "medications", maxlength: 500 })),
+    el("label", {}, "Notes", el("textarea", { name: "notes", rows: 5, maxlength: 10000 })),
+    el("button", { type: "submit" }, "Encrypt, sign & store"));
+  return [pageHeader("New record", "Encrypted for the patient and you, then signed with your hybrid keys."), form];
+}
 
-async function runBenchmark(iterations, button) {
+// ---- Prescriptions -----------------------------------------------------------------------------
+
+async function renderPrescriptions() {
+  const { ok, data } = await api("/api/prescriptions");
+  if (!ok) return empty(data.error || "Could not load prescriptions.");
+  const doctor = me.role === "doctor";
+  const rows = data.prescriptions.map((m) => el("tr", {},
+    el("td", {}, el("a", { href: `#/rx/${m.id}`, class: "mono" }, m.rx_code)),
+    el("td", {}, doctor ? m.patient : m.author),
+    el("td", {}, fmtDate(m.issued_at)), el("td", {}, fmtDate(m.expires_at)),
+    el("td", {}, statusPill(m.status)),
+    el("td", { class: "actions" }, linkButton(`#/rx/${m.id}`, m.status === "active" ? "View & QR" : "View", "small"))));
+  return [
+    pageHeader(doctor ? "Prescriptions" : "My prescriptions",
+      "Each prescription is encrypted, dual-signed, and carries a QR code any pharmacy can verify.",
+      doctor ? linkButton("#/new-rx", "Issue prescription") : null),
+    el("div", { class: "table-wrap" }, el("table", { class: "data" },
+      el("thead", {}, el("tr", {}, ["Code", doctor ? "Patient" : "Prescriber", "Issued", "Valid until", "Status", ""].map((h) => el("th", {}, h)))),
+      el("tbody", {}, rows.length ? rows : el("tr", {}, el("td", { colspan: 6, class: "hint" }, "No prescriptions yet."))))),
+  ];
+}
+
+function medRow() {
+  const row = el("div", { class: "med-row" },
+    el("input", { name: "name", placeholder: "Medication", maxlength: 200, required: true, "aria-label": "Medication" }),
+    el("input", { name: "dose", placeholder: "Dose (e.g. 500 mg)", maxlength: 200, "aria-label": "Dose" }),
+    el("input", { name: "frequency", placeholder: "Frequency", maxlength: 200, "aria-label": "Frequency" }),
+    el("input", { name: "duration", placeholder: "Duration", maxlength: 200, "aria-label": "Duration" }),
+    el("input", { name: "quantity", placeholder: "Quantity", maxlength: 200, "aria-label": "Quantity" }),
+    el("button", { type: "button", class: "ghost small", "aria-label": "Remove medication", onclick: () => {
+      if (row.parentElement.children.length > 1) row.remove();
+    } }, "✕"));
+  return row;
+}
+
+async function renderNewRx() {
+  if (me.role !== "doctor") return empty("Only doctors can issue prescriptions.");
+  const select = el("select", { name: "patient", required: true });
+  await patientOptions(select);
+  const meds = el("div", { class: "med-rows" }, medRow());
+  const form = el("form", { class: "card form-card wide", onsubmit: async (ev) => {
+    ev.preventDefault();
+    const fd = new FormData(form);
+    const medications = [...meds.children].map((row) =>
+      Object.fromEntries([...row.querySelectorAll("input")].map((i) => [i.name, i.value.trim()])));
+    const body = { patient: fd.get("patient"), valid_days: Number(fd.get("valid_days")), instructions: fd.get("instructions"), medications };
+    if (!body.patient) return toast("Choose a patient", true);
+    const { ok, data } = await api("/api/prescriptions", { method: "POST", body });
+    if (!ok) return toast(data.error || "Could not issue prescription", true);
+    toast("Prescription encrypted, signed and issued.");
+    location.hash = `#/rx/${data.id}`;
+  } },
+    el("div", { class: "grid-2 tight" },
+      el("label", {}, "Patient", select),
+      el("label", {}, "Valid for (days)", el("input", { name: "valid_days", type: "number", min: 1, max: 365, value: 30, required: true }))),
+    el("fieldset", {}, el("legend", {}, "Medications"), meds,
+      el("button", { type: "button", class: "ghost small", onclick: () => meds.children.length < 10 && meds.append(medRow()) }, "+ Add medication")),
+    el("label", {}, "Instructions for the patient / pharmacist", el("textarea", { name: "instructions", rows: 3, maxlength: 2000 })),
+    el("button", { type: "submit" }, "Sign & issue prescription"));
+  return [pageHeader("Issue prescription", "Signed with Ed25519 + ML-DSA-65. The patient gets a printable copy with a QR code."), form];
+}
+
+async function renderRxDetail(id) {
+  const { ok, status, data } = await api(`/api/prescriptions/${encodeURIComponent(id)}`);
+  if (status === 409) {
+    return [pageHeader(`Prescription ${data.meta.rx_code}`),
+      el("div", { class: "banner bad" }, "⚠ This prescription failed verification and cannot be shown."), checkPills(data.signature)];
+  }
+  if (!ok) return empty(data.error || "Could not open prescription.");
+  const m = data.meta;
+  const c = data.content || {};
+
+  const actions = [
+    el("button", { onclick: () => window.print() }, "Print / Save as PDF"),
+    el("a", { class: "button ghost", href: data.verify_url, target: "_blank", rel: "noopener" }, "Open pharmacy view"),
+    el("button", { class: "ghost", onclick: async () => {
+      try { await navigator.clipboard.writeText(data.pharmacy_code); toast("Pharmacy code copied."); }
+      catch { toast("Copy failed. Select the code under the QR instead.", true); }
+    } }, "Copy code"),
+  ];
+  if (me.role === "doctor" && m.status === "active") {
+    actions.push(el("button", { class: "danger", onclick: async () => {
+      if (!confirm(`Revoke ${m.rx_code}? Pharmacies will refuse it from now on.`)) return;
+      const r = await api(`/api/prescriptions/${m.id}/revoke`, { method: "POST" });
+      if (!r.ok) return toast(r.data.error || "Revoke failed", true);
+      toast(`${m.rx_code} revoked.`);
+      route();
+    } }, "Revoke"));
+  }
+
+  const card = el("article", { class: "rx-card" },
+    el("header", { class: "rx-head" },
+      el("div", {}, el("div", { class: "rx-brand" }, "◈ SentinelHealth e-Prescription"), el("div", { class: "rx-code mono" }, m.rx_code)),
+      statusPill(m.status)),
+    el("dl", { class: "rx-meta" },
+      el("div", {}, el("dt", {}, "Patient"), el("dd", {}, m.patient)),
+      el("div", {}, el("dt", {}, "Prescriber"), el("dd", {}, m.author)),
+      el("div", {}, el("dt", {}, "Issued"), el("dd", {}, fmtDate(m.issued_at))),
+      el("div", {}, el("dt", {}, "Valid until"), el("dd", {}, fmtDate(m.expires_at)))),
+    el("table", { class: "data rx-meds" },
+      el("thead", {}, el("tr", {}, ["Medication", "Dose", "Frequency", "Duration", "Quantity"].map((h) => el("th", {}, h)))),
+      el("tbody", {}, (c.medications || []).map((x) =>
+        el("tr", {}, el("td", {}, el("strong", {}, x.name)), el("td", {}, x.dose || "—"), el("td", {}, x.frequency || "—"),
+          el("td", {}, x.duration || "—"), el("td", {}, x.quantity || "—"))))),
+    c.instructions ? el("p", { class: "rx-instructions" }, el("strong", {}, "Instructions: "), c.instructions) : null,
+    el("footer", { class: "rx-foot" },
+      el("div", { class: "qr" }, svgNode(data.qr_svg)),
+      el("div", { class: "rx-verify" },
+        el("strong", {}, "Scan to verify at any pharmacy"),
+        el("p", {}, "The code holds this prescription's id and decryption key. The pharmacy checks the prescriber's Clinic Authority certificate and both signatures, then records the dispense so it cannot be reused."),
+        checkPills(data.signature),
+        el("dl", { class: "fields compact" },
+          el("dt", {}, "Prescriber key"), el("dd", { class: "mono" }, data.doctor_fingerprint),
+          el("dt", {}, "Clinic Authority"), el("dd", { class: "mono" }, data.authority_fingerprint)),
+        el("p", { class: "mono code-text" }, data.pharmacy_code))));
+
+  return [
+    el("div", { class: "page-header no-print" },
+      el("div", {}, el("a", { href: "#/prescriptions", class: "hint" }, "← Prescriptions"), el("h1", {}, `Prescription ${m.rx_code}`)),
+      el("div", { class: "actions" }, ...actions)),
+    card,
+  ];
+}
+
+// ---- Attack Lab ---------------------------------------------------------------------------------
+
+async function renderLab() {
+  const [sc, recs, rxs] = await Promise.all([api("/api/lab/scenarios"), api("/api/records"), api("/api/prescriptions")]);
+  if (!sc.ok) return empty(sc.data.error || "Could not load the Attack Lab.");
+  const records = recs.ok ? recs.data.records : [];
+  const prescriptions = rxs.ok ? rxs.data.prescriptions : [];
+
+  const recordSel = el("select", { "aria-label": "Target record" },
+    records.length ? records.map((r) => el("option", { value: r.id }, `Record #${r.id}: ${r.patient} (by ${r.author})`))
+      : el("option", { value: "" }, "No records yet"));
+  const rxSel = el("select", { "aria-label": "Target prescription" },
+    prescriptions.length ? prescriptions.map((m) => el("option", { value: m.id }, `${m.rx_code}: ${m.patient} (${m.status})`))
+      : el("option", { value: "" }, "No prescriptions yet"));
+
+  const year = el("input", { type: "range", min: 2026, max: 2045, value: 2040, "aria-label": "Simulated year" });
+  const qday = el("input", { type: "number", min: 2027, max: 2045, value: 2035, class: "narrow", "aria-label": "Q-day year" });
+  const yearLabel = el("strong", {});
+  const syncYear = () => {
+    const after = Number(year.value) >= Number(qday.value);
+    yearLabel.textContent = `${year.value} ${after ? "(after Q-day)" : "(before Q-day)"}`;
+    yearLabel.className = after ? "bad-text" : "ok-text";
+  };
+  syncYear();
+
+  const result = el("div", { id: "lab-result" });
+  const params = (s) => ({
+    scenario: s.id,
+    target_id: Number(s.target === "record" ? recordSel.value : rxSel.value),
+    year: Number(year.value), qday: Number(qday.value),
+  });
+
+  async function run(s, button) {
+    const p = params(s);
+    if (!p.target_id) return toast(`Create a ${s.target} first, then attack it.`, true);
+    if (button) button.disabled = true;
+    const { ok, data } = await api("/api/lab/run", { method: "POST", body: p });
+    if (button) button.disabled = false;
+    if (!ok) return toast(data.error || "Scenario failed to run", true);
+    result.replaceChildren(labResult(s, data));
+    result.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+  year.addEventListener("input", syncYear);
+  qday.addEventListener("input", syncYear);
+  const qdayScenario = sc.data.scenarios.find((s) => s.id === "qday");
+  year.addEventListener("change", () => result.firstChild?.dataset.scenario === "qday" && run(qdayScenario));
+
+  async function runAll(button) {
+    button.disabled = true;
+    const rows = [];
+    for (const s of sc.data.scenarios) {
+      const p = params(s);
+      if (!p.target_id) continue;
+      const { ok, data } = await api("/api/lab/run", { method: "POST", body: { ...p, year: Math.max(p.year, p.qday) } });
+      if (ok) rows.push([s, data]);
+    }
+    button.disabled = false;
+    result.replaceChildren(scoreboard(rows, (s) => run(s)));
+    result.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  const card = (s) => {
+    const btn = el("button", { class: "small", onclick: () => run(s, btn) }, "Launch attack");
+    return el("div", { class: "card scenario" },
+      el("div", { class: "scenario-head" }, el("h3", {}, s.title), pill(s.target, "info")),
+      el("p", {}, el("span", { class: "label" }, "Attacker: "), s.threat),
+      el("p", {}, el("span", { class: "label" }, "Goal: "), s.goal),
+      s.id === "qday" ? el("div", { class: "qday-controls" },
+        el("label", { class: "inline" }, "Year ", year, yearLabel),
+        el("label", { class: "inline" }, "Q-day ", qday)) : null,
+      btn);
+  };
+
+  const live = el("button", { class: "danger small", onclick: async () => {
+    if (!recordSel.value) return toast("Create a record first.", true);
+    if (!confirm(`Really flip one bit of record #${recordSel.value} in the database? Run again to restore it.`)) return;
+    const { ok, data } = await api(`/api/demo/tamper/${recordSel.value}`, { method: "POST" });
+    if (!ok) return toast(data.error || "Tamper failed", true);
+    toast(`Record #${recordSel.value} corrupted on disk. Open it under Records to see it refused.`);
+  } }, "Corrupt stored record");
+
+  const runAllBtn = el("button", { onclick: () => runAll(runAllBtn) }, "Run all attacks");
+  const recordScenarios = sc.data.scenarios.filter((s) => s.target === "record");
+  const rxScenarios = sc.data.scenarios.filter((s) => s.target === "prescription");
+
+  return [
+    pageHeader("Attack Lab", "Each attack runs on a copy of real data and is judged by the same code the app uses. Nothing stored is changed.", runAllBtn),
+    el("div", { class: "card targets" },
+      el("label", {}, "Target record", recordSel),
+      el("label", {}, "Target prescription", rxSel)),
+    result,
+    el("h2", { class: "section-title" }, "Attacks on medical records"),
+    el("div", { class: "scenario-grid" }, recordScenarios.map(card)),
+    el("h2", { class: "section-title" }, "Attacks on prescriptions"),
+    el("div", { class: "scenario-grid" }, rxScenarios.map(card),
+      el("div", { class: "card scenario live" },
+        el("div", { class: "scenario-head" }, el("h3", {}, "Live tamper"), pill("modifies data", "warn")),
+        el("p", {}, "Unlike the sandboxed attacks, this really corrupts the selected record on disk, so you can watch the normal Records page refuse it."),
+        live)),
+  ];
+}
+
+function labResult(s, r) {
+  const icon = (st) => st.actor === "attacker" ? "➤" : st.actor === "info" ? "ℹ" : st.passed ? "✓" : "✗";
+  const stepClass = (st) => st.actor === "system" ? `system ${st.passed ? "pass" : "fail"}` : st.actor;
+  return el("section", { class: "card lab-result", "data-scenario": s.id },
+    el("div", { class: "panel-head" }, el("h2", {}, r.title), el("span", { class: "hint" }, `Target: ${s.target}`)),
+    el("div", { class: `banner ${r.attack_succeeded ? "bad" : "ok"}` },
+      el("strong", {}, r.attack_succeeded ? "Attack succeeded. " : "Attack blocked. "), r.verdict),
+    el("ol", { class: "timeline" }, r.steps.map((st) =>
+      el("li", { class: stepClass(st) }, el("span", { class: "step-icon", "aria-hidden": "true" }, icon(st)), el("span", {}, st.text)))),
+    el("div", { class: "compare" },
+      el("div", { class: `compare-col ${r.attack_succeeded ? "bad" : "ok"}` },
+        el("div", { class: "compare-title" }, "SentinelHealth (hybrid + Clinic Authority)"),
+        el("div", { class: "compare-verdict" }, r.attack_succeeded ? "Breached" : "Protected")),
+      el("div", { class: `compare-col ${r.classical_succeeds ? "bad" : "ok"}` },
+        el("div", { class: "compare-title" }, "Classical-only system (X25519 + Ed25519)"),
+        el("div", { class: "compare-verdict" }, r.classical_succeeds ? "Breached" : "Protected"),
+        el("p", { class: "hint" }, r.classical_note))),
+    r.leaked_preview ? el("div", { class: "leak" }, el("div", { class: "label" }, "What the attacker reads on a classical-only system:"),
+      el("code", { class: "mono" }, r.leaked_preview)) : null);
+}
+
+function scoreboard(rows, rerun) {
+  const blocked = rows.filter(([, d]) => !d.attack_succeeded).length;
+  const classical = rows.filter(([, d]) => d.classical_succeeds).length;
+  return el("section", { class: "card lab-result" },
+    el("div", { class: "panel-head" }, el("h2", {}, "Scoreboard"), el("span", { class: "hint" }, "Q-day scenario run after Q-day")),
+    el("div", { class: "stats" },
+      stat("Blocked by SentinelHealth", `${blocked}/${rows.length}`, null, blocked === rows.length ? "good" : "badstat"),
+      stat("Would breach a classical-only system", `${classical}/${rows.length}`, null, "badstat")),
+    el("div", { class: "table-wrap" }, el("table", { class: "data" },
+      el("thead", {}, el("tr", {}, ["Attack", "SentinelHealth", "Classical-only", ""].map((h) => el("th", {}, h)))),
+      el("tbody", {}, rows.map(([s, d]) => el("tr", {},
+        el("td", {}, s.title),
+        el("td", {}, pill(d.attack_succeeded ? "Breached" : "Blocked", d.attack_succeeded ? "bad" : "ok")),
+        el("td", {}, pill(d.classical_succeeds ? "Breached" : "Blocked", d.classical_succeeds ? "bad" : "ok")),
+        el("td", { class: "actions" }, el("button", { class: "small ghost", onclick: () => rerun(s) }, "Details"))))))));
+}
+
+// ---- Audit ------------------------------------------------------------------------------------------
+
+async function renderAudit() {
+  const { ok, data } = await api("/api/audit");
+  if (!ok) return empty(data.error || "Could not load the audit log.");
+  const rows = data.entries.slice().reverse().map((e) => el("tr", {},
+    el("td", {}, e.id), el("td", { class: "nowrap" }, fmtTime(e.ts)), el("td", {}, e.actor),
+    el("td", {}, ACTIONS[e.action] || e.action), el("td", {}, e.record_id ?? ""), el("td", {}, e.detail),
+    el("td", {}, pill(e.chain_ok ? "linked" : "BROKEN", e.chain_ok ? "ok" : "bad")),
+    el("td", {}, pill(e.signature.valid ? "valid" : "INVALID", e.signature.valid ? "ok" : "bad"))));
+  return [
+    pageHeader(me.role === "doctor" ? "Audit log" : "Access history",
+      "Append-only and hash-chained. Every entry carries the actor's Ed25519 + ML-DSA-65 signature."),
+    el("div", { class: "table-wrap" }, el("table", { class: "data" },
+      el("thead", {}, el("tr", {}, ["#", "Time", "Actor", "Action", "Record", "Detail", "Chain", "Signature"].map((h) => el("th", {}, h)))),
+      el("tbody", {}, rows))),
+  ];
+}
+
+// ---- Benchmark ----------------------------------------------------------------------------------------
+
+function renderBenchmark() {
+  const out = el("div", {});
+  const input = el("input", { name: "iterations", type: "number", min: 1, max: 500, value: 50, class: "narrow" });
+  const btn = el("button", { type: "submit" }, "Run benchmark");
+  const form = el("form", { class: "inline", onsubmit: (ev) => { ev.preventDefault(); runBenchmark(Number(input.value) || 50, btn, out); } },
+    el("label", { class: "inline" }, "Iterations ", input), btn);
+  return [pageHeader("Hybrid vs classical", "Latency and size cost of adding ML-KEM-768 and ML-DSA-65.", form), out];
+}
+
+async function runBenchmark(iterations, button, out) {
   button.disabled = true;
-  $("#bench-out").replaceChildren(el("p", { class: "hint" }, `Running ${iterations} iterations of each operation…`));
+  out.replaceChildren(el("p", { class: "hint" }, `Running ${iterations} iterations of each operation…`));
   const { ok, data } = await api(`/api/benchmark?iterations=${iterations}`);
   button.disabled = false;
   if (!ok) return toast(data.error || "Benchmark failed", true);
@@ -211,31 +654,22 @@ async function runBenchmark(iterations, button) {
     const bar = (v, cls) => { const b = el("div", { class: cls }); b.style.width = `${(v / max) * 100}%`; return b; };
     return el("td", { class: "bar-cell" }, bar(c, "bar classical"), bar(h, "bar"));
   };
+  const table = (head, rows) => el("div", { class: "table-wrap" }, el("table", { class: "data" },
+    el("thead", {}, el("tr", {}, head.map((h) => el("th", {}, h)))), el("tbody", {}, rows)));
 
-  const timing = el("table", { class: "data" },
-    el("thead", {}, el("tr", {}, el("th", {}, "Operation"), el("th", {}, "Classical (µs)"), el("th", {}, "Hybrid (µs)"), el("th", {}, "Overhead"), el("th", {}, ""))),
-    el("tbody", {}, ...data.timings.map((t) => el("tr", {},
-      el("td", {}, t.operation),
-      el("td", { class: "num" }, t.classical_us.toFixed(1)),
-      el("td", { class: "num" }, t.hybrid_us.toFixed(1)),
-      el("td", { class: "num" }, `${(t.hybrid_us / t.classical_us).toFixed(1)}×`),
-      bars(t.classical_us, t.hybrid_us)))));
-
-  const sizes = el("table", { class: "data" },
-    el("thead", {}, el("tr", {}, el("th", {}, "Item"), el("th", {}, "Classical"), el("th", {}, "Hybrid"), el("th", {}, ""))),
-    el("tbody", {}, ...data.sizes.map((s) => el("tr", {},
-      el("td", {}, s.item),
-      el("td", { class: "num" }, fmtBytes(s.classical_bytes)),
-      el("td", { class: "num" }, fmtBytes(s.hybrid_bytes)),
+  out.replaceChildren(
+    el("p", { class: "hint" }, `Mean of ${data.iterations} runs. Grey bar: classical (X25519 + Ed25519). Blue bar: hybrid (adds ML-KEM-768 + ML-DSA-65).`),
+    el("h2", { class: "section-title" }, "Latency"),
+    table(["Operation", "Classical (µs)", "Hybrid (µs)", "Overhead", ""], data.timings.map((t) => el("tr", {},
+      el("td", {}, t.operation), el("td", { class: "num" }, t.classical_us.toFixed(1)), el("td", { class: "num" }, t.hybrid_us.toFixed(1)),
+      el("td", { class: "num" }, `${(t.hybrid_us / t.classical_us).toFixed(1)}×`), bars(t.classical_us, t.hybrid_us)))),
+    el("h2", { class: "section-title" }, "Sizes"),
+    table(["Item", "Classical", "Hybrid", ""], data.sizes.map((s) => el("tr", {},
+      el("td", {}, s.item), el("td", { class: "num" }, fmtBytes(s.classical_bytes)), el("td", { class: "num" }, fmtBytes(s.hybrid_bytes)),
       bars(s.classical_bytes, s.hybrid_bytes)))));
-
-  $("#bench-out").replaceChildren(
-    el("p", { class: "hint" }, `Mean of ${data.iterations} runs. Classical = X25519 + Ed25519. Hybrid = X25519 + ML-KEM-768 + Ed25519 + ML-DSA-65. Grey bar: classical, blue bar: hybrid.`),
-    el("h3", {}, "Latency"), el("div", { class: "table-wrap" }, timing),
-    el("h3", {}, "Sizes"), el("div", { class: "table-wrap" }, sizes));
 }
 
-// ---- Wiring ------------------------------------------------------------------------------
+// ---- Wiring --------------------------------------------------------------------------------------------
 
 function formJSON(form) { return Object.fromEntries(new FormData(form).entries()); }
 
@@ -259,34 +693,16 @@ document.addEventListener("DOMContentLoaded", async () => {
     const { ok, data } = await api("/api/register", { method: "POST", body: formJSON(ev.target) });
     btn.disabled = false;
     if (!ok) return toast(data.error || "Registration failed", true);
-    toast(`Account ${data.username} created with hybrid keys. You can log in now.`);
+    toast(`Account ${data.username} created with certified hybrid keys. You can log in now.`);
     $("#login-form [name=username]").value = data.username;
     ev.target.reset();
-  });
-
-  $("#record-form").addEventListener("submit", async (ev) => {
-    ev.preventDefault();
-    const { patient, ...record } = formJSON(ev.target);
-    if (!patient) return toast("Choose a patient", true);
-    const { ok, data } = await api("/api/records", { method: "POST", body: { patient, record } });
-    if (!ok) return toast(data.error || "Could not save record", true);
-    toast(`Record #${data.id} encrypted, signed and stored.`);
-    ev.target.reset();
-    selectTab("records");
-  });
-
-  $("#bench-form").addEventListener("submit", (ev) => {
-    ev.preventDefault();
-    runBenchmark(Number(formJSON(ev.target).iterations) || 50, ev.target.querySelector("button"));
   });
 
   $("#logout-btn").addEventListener("click", async () => {
     await api("/api/logout", { method: "POST" });
     showAuth();
   });
-  $("#refresh-records").addEventListener("click", loadRecords);
-  $("#refresh-audit").addEventListener("click", loadAudit);
-  document.querySelectorAll(".tabs button").forEach((b) => b.addEventListener("click", () => selectTab(b.dataset.tab)));
+  window.addEventListener("hashchange", route);
 
   if (auth.token) {
     const { ok, data } = await api("/api/me");

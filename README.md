@@ -11,7 +11,9 @@ classical and post-quantum cryptography, so they stay confidential if either fam
 | Key derivation | HKDF-SHA-512 over both shared secrets |
 | Record encryption | XChaCha20-Poly1305 |
 | Signatures | Ed25519 + ML-DSA-65; both must verify |
-| Storage | SQLite: ciphertext, signatures, encapsulations, public keys, audit log |
+| Storage | SQLite: ciphertext, signatures, encapsulations, certified public keys, prescriptions, audit log |
+| Key certificates | Clinic Authority hybrid signature over each user's username, role and public keys |
+| QR codes | nayuki-qr-code-generator (vcpkg), rendered server-side as SVG |
 | Private keys | `data/keys/<user>.key`, Argon2id + XChaCha20-Poly1305, mode 0600 |
 | Sessions | random 256-bit tokens; keys held in `sodium_malloc` memory, wiped on logout / idle timeout |
 | Build | CMake + vcpkg (liboqs-cpp is header-only, fetched at a pinned commit) |
@@ -40,7 +42,9 @@ cmake --preset default && cmake --build build -j
 Then open <http://127.0.0.1:8080>. Run the tests with `ctest --preset default` (or `./build/sentinel-tests`).
 
 Environment variables: `SENTINEL_PORT` (8080), `SENTINEL_DATA_DIR` (`./data`),
-`SENTINEL_WEB_DIR` (`./web`), `SENTINEL_IDLE_TIMEOUT` in seconds (900).
+`SENTINEL_WEB_DIR` (`./web`), `SENTINEL_IDLE_TIMEOUT` in seconds (900), and
+`SENTINEL_CLINIC_PASSPHRASE`, which unlocks the Clinic Authority key. A built-in development
+passphrase is used, with a warning, when it is unset.
 
 ## How a record is protected
 
@@ -55,35 +59,64 @@ Environment variables: `SENTINEL_PORT` (8080), `SENTINEL_DATA_DIR` (`./data`),
 5. Every action is appended to `audit_log`. Each entry is hash-chained (BLAKE2b) and signed by the
    actor's hybrid keys, and SQLite triggers block `UPDATE` and `DELETE`.
 
-## Demos (from the Records page)
+## Features
 
-- **Tamper**: flips one ciphertext bit in the database. Open and Verify then fail and access is denied.
-  Press it again to restore the record.
-- **HNDL demo**: assumes X25519 is broken. The hybrid wrap still holds, while a classical-only wrap of
-  the same key leaks the record.
-- **Benchmark tab**: latency and size, hybrid against classical-only.
+- **Role dashboards.** Doctors see patients treated, records written, prescription status, their own
+  recent activity and their key status. Patients see prescriptions ready to collect, a "who accessed
+  my data" feed, their care team and their key status.
+- **Signed e-prescriptions.** A doctor issues a prescription that is encrypted, signed with Ed25519 +
+  ML-DSA-65, and printable (Print / Save as PDF) with a QR code. The QR holds
+  `SHRX1.<rx_code>.<key>`, the prescription id plus its decryption key. Any pharmacy opens
+  `verify.html` without an account. It decrypts the prescription, checks the prescriber's certificate
+  and both signatures, and marks it dispensed exactly once. Doctors can revoke a prescription.
+- **Clinic Authority.** A clinic-level hybrid key certifies every user's public keys. The key lives in
+  `data/authority/`, encrypted under `SENTINEL_CLINIC_PASSPHRASE`, outside the database. Because of
+  it, an attacker who rewrites the database cannot swap in their own keys for a doctor's.
+- **Attack Lab.** Nine attacks run against copies of real records and prescriptions and are judged by
+  the same code the app uses: tampering, relabelling, signature downgrade, quantum signature forgery,
+  key-exchange downgrade, doctor key substitution, harvest-now-decrypt-later (with a year / Q-day
+  slider), prescription forgery and prescription replay. Each run shows the attacker's steps, every
+  check, and the outcome on a classical-only system. "Run all attacks" builds a scoreboard. A
+  separate "Live tamper" button really corrupts a stored record, so you can watch the normal Records
+  page refuse it.
+- **Benchmark**: latency and size, hybrid against classical-only.
 
 ## API
 
 | Method | Path | |
 |---|---|---|
 | POST | `/api/register` | `{username, role, passphrase}` |
-| POST | `/api/login` | returns `{token, role}`; send as `Authorization: Bearer` |
+| POST | `/api/login` | returns `{token, role, fingerprint, ...}`; send as `Authorization: Bearer` |
 | POST | `/api/logout` | |
-| GET | `/api/me`, `/api/patients` | |
+| GET | `/api/me`, `/api/dashboard`, `/api/patients` | |
 | GET / POST | `/api/records` | list / create `{patient, record:{...}}` |
 | GET | `/api/records/<id>` | verify + decrypt (409 if tampered) |
 | POST | `/api/records/<id>/verify` | |
-| GET | `/api/audit` | |
-| GET | `/api/benchmark?iterations=N` | |
-| POST | `/api/demo/tamper/<id>`, `/api/demo/hndl/<id>` | |
+| GET / POST | `/api/prescriptions` | list / issue `{patient, valid_days, medications:[...], instructions}` |
+| GET | `/api/prescriptions/<id>` | content, pharmacy code, QR (SVG) |
+| POST | `/api/prescriptions/<id>/revoke` | prescribing doctor only |
+| POST | `/api/rx/verify`, `/api/rx/dispense` | **public**, `{code}` |
+| GET | `/api/lab/scenarios` | |
+| POST | `/api/lab/run` | `{scenario, target_id, year, qday}` |
+| POST | `/api/demo/tamper/<id>` | live tamper toggle |
+| GET | `/api/audit`, `/api/benchmark?iterations=N` | |
 
 ## Layout
 
 ```
-include/sentinel/   crypto, storage, session, vault, benchmark headers
-src/                implementations + main.cpp (Crow routes)
-web/                index.html, app.js, style.css
+include/sentinel/   module headers
+src/
+  crypto.cpp            hybrid KEM, signatures, AEAD, key files
+  protocol.cpp          canonical bytes of everything signed or authenticated
+  clinic_authority.cpp  certifies user keys
+  storage.cpp           SQLite (users, records, prescriptions, audit log)
+  session.cpp           in-memory sessions with idle timeout
+  vault.cpp             accounts, records, access control, audit
+  prescriptions.cpp     e-prescriptions, QR codes, pharmacy verification
+  attack_lab.cpp        sandboxed attack scenarios
+  benchmark.cpp         hybrid vs classical measurements
+  main.cpp              Crow routes and dashboards
+web/                index.html + app.js (app), verify.html + verify.js (pharmacy), style.css
 tests/              test_main.cpp (ctest)
 ```
 
@@ -95,5 +128,7 @@ tests/              test_main.cpp (ctest)
 - liboqs-cpp holds temporary secret-key copies in ordinary heap memory, which it cleanses on destruction.
 - There is no login rate limiting yet. The passphrase also passes through Crow's request buffer,
   which the backend cannot wipe.
-- Author public keys are trusted from the database. Pinning them, or signing them with a CA key,
-  would stop a database-level key swap.
+- Dispensing at the public pharmacy endpoint is recorded on the prescription but not in the signed
+  audit log, because pharmacies have no keys.
+- Anyone holding a prescription's QR code can read it. That is by design (the paper is the
+  capability), so treat it like a paper prescription.

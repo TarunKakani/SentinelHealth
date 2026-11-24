@@ -55,6 +55,31 @@ CREATE TABLE IF NOT EXISTS audit_log (
   sig_mldsa   BLOB NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS prescriptions (
+  id           INTEGER PRIMARY KEY,
+  rx_code      TEXT NOT NULL UNIQUE,
+  patient_id   INTEGER NOT NULL REFERENCES users(id),
+  author_id    INTEGER NOT NULL REFERENCES users(id),
+  issued_at    INTEGER NOT NULL,
+  expires_at   INTEGER NOT NULL,
+  nonce        BLOB NOT NULL,
+  ciphertext   BLOB NOT NULL,
+  sig_ed25519  BLOB NOT NULL,
+  sig_mldsa    BLOB NOT NULL,
+  dispensed_at INTEGER,
+  revoked_at   INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS prescription_keys (
+  rx_id         INTEGER NOT NULL REFERENCES prescriptions(id),
+  recipient_id  INTEGER NOT NULL REFERENCES users(id),
+  eph_x25519_pk BLOB NOT NULL,
+  mlkem_ct      BLOB NOT NULL,
+  wrap_nonce    BLOB NOT NULL,
+  wrapped_key   BLOB NOT NULL,
+  PRIMARY KEY (rx_id, recipient_id)
+);
+
 CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_log
 BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit_log
@@ -109,7 +134,8 @@ class Stmt {
   sqlite3_stmt* st_ = nullptr;
 };
 
-constexpr const char* kUserCols = "id, username, role, x25519_pk, mlkem_pk, ed25519_pk, mldsa_pk, created_at";
+constexpr const char* kUserCols =
+    "id, username, role, x25519_pk, mlkem_pk, ed25519_pk, mldsa_pk, created_at, cert_ed25519, cert_mldsa";
 
 UserRow read_user(const Stmt& s) {
   UserRow u;
@@ -118,6 +144,7 @@ UserRow read_user(const Stmt& s) {
   u.role = s.text(2);
   u.pub = {s.blob(3), s.blob(4), s.blob(5), s.blob(6)};
   u.created_at = s.i64(7);
+  u.cert = {s.blob(8), s.blob(9)};
   return u;
 }
 
@@ -135,6 +162,26 @@ RecordRow read_record(const Stmt& s) {
   return r;
 }
 
+constexpr const char* kRxCols =
+    "id, rx_code, patient_id, author_id, issued_at, expires_at, nonce, ciphertext, sig_ed25519, sig_mldsa, "
+    "dispensed_at, revoked_at";
+
+PrescriptionRow read_prescription(const Stmt& s) {
+  PrescriptionRow r;
+  r.id = s.i64(0);
+  r.rx_code = s.text(1);
+  r.patient_id = s.i64(2);
+  r.author_id = s.i64(3);
+  r.issued_at = s.i64(4);
+  r.expires_at = s.i64(5);
+  r.nonce = s.blob(6);
+  r.ciphertext = s.blob(7);
+  r.sig = {s.blob(8), s.blob(9)};
+  if (!s.is_null(10)) r.dispensed_at = s.i64(10);
+  if (!s.is_null(11)) r.revoked_at = s.i64(11);
+  return r;
+}
+
 }  // namespace
 
 Storage::Storage(const std::filesystem::path& db_path) {
@@ -146,6 +193,20 @@ Storage::Storage(const std::filesystem::path& db_path) {
     throw StorageError("cannot open database: " + msg);
   }
   exec(kSchema);
+  migrate();
+}
+
+// Brings databases created by older builds up to the current schema.
+void Storage::migrate() {
+  bool has_cert = false;
+  {
+    Stmt s(db_, "PRAGMA table_info(users)");
+    while (s.step()) has_cert |= s.text(1) == "cert_ed25519";
+  }
+  if (!has_cert) {
+    exec("ALTER TABLE users ADD COLUMN cert_ed25519 BLOB NOT NULL DEFAULT x'';"
+         "ALTER TABLE users ADD COLUMN cert_mldsa BLOB NOT NULL DEFAULT x'';");
+  }
 }
 
 Storage::~Storage() { sqlite3_close(db_); }
@@ -162,13 +223,13 @@ void Storage::exec(const char* sql) {
 // ---- Users ---------------------------------------------------------------------------
 
 std::int64_t Storage::insert_user(const std::string& username, const std::string& role, const PublicKeys& pub,
-                                  std::int64_t created_at) {
+                                  std::int64_t created_at, const HybridSignature& cert) {
   std::lock_guard lock(mu_);
   Stmt s(db_,
-         "INSERT INTO users (username, role, x25519_pk, mlkem_pk, ed25519_pk, mldsa_pk, created_at) "
-         "VALUES (?, ?, ?, ?, ?, ?, ?)");
+         "INSERT INTO users (username, role, x25519_pk, mlkem_pk, ed25519_pk, mldsa_pk, created_at, cert_ed25519, "
+         "cert_mldsa) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
   s.bind(1, username).bind(2, role).bind(3, pub.x25519).bind(4, pub.mlkem).bind(5, pub.ed25519);
-  s.bind(6, pub.mldsa).bind(7, created_at);
+  s.bind(6, pub.mldsa).bind(7, created_at).bind(8, cert.ed25519).bind(9, cert.mldsa);
   s.step();
   return sqlite3_last_insert_rowid(db_);
 }
@@ -196,6 +257,21 @@ std::vector<UserRow> Storage::users_with_role(const std::string& role) {
   std::vector<UserRow> out;
   while (s.step()) out.push_back(read_user(s));
   return out;
+}
+
+std::vector<UserRow> Storage::all_users() {
+  std::lock_guard lock(mu_);
+  Stmt s(db_, (std::string("SELECT ") + kUserCols + " FROM users ORDER BY id").c_str());
+  std::vector<UserRow> out;
+  while (s.step()) out.push_back(read_user(s));
+  return out;
+}
+
+void Storage::set_user_cert(std::int64_t id, const HybridSignature& cert) {
+  std::lock_guard lock(mu_);
+  Stmt s(db_, "UPDATE users SET cert_ed25519 = ?, cert_mldsa = ? WHERE id = ?");
+  s.bind(1, cert.ed25519).bind(2, cert.mldsa).bind(3, id);
+  s.step();
 }
 
 // ---- Records -------------------------------------------------------------------------
@@ -268,6 +344,95 @@ bool Storage::flip_ciphertext_byte(std::int64_t record_id) {
   u.bind(1, ct).bind(2, record_id);
   u.step();
   return true;
+}
+
+// ---- Prescriptions -------------------------------------------------------------------
+
+std::int64_t Storage::insert_prescription(const PrescriptionRow& rx) {
+  std::lock_guard lock(mu_);
+  exec("BEGIN IMMEDIATE");
+  try {
+    Stmt s(db_,
+           "INSERT INTO prescriptions (rx_code, patient_id, author_id, issued_at, expires_at, nonce, ciphertext, "
+           "sig_ed25519, sig_mldsa) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    s.bind(1, rx.rx_code).bind(2, rx.patient_id).bind(3, rx.author_id).bind(4, rx.issued_at);
+    s.bind(5, rx.expires_at).bind(6, rx.nonce).bind(7, rx.ciphertext).bind(8, rx.sig.ed25519);
+    s.bind(9, rx.sig.mldsa);
+    s.step();
+    std::int64_t id = sqlite3_last_insert_rowid(db_);
+
+    for (const auto& k : rx.keys) {
+      Stmt ks(db_,
+              "INSERT INTO prescription_keys (rx_id, recipient_id, eph_x25519_pk, mlkem_ct, wrap_nonce, "
+              "wrapped_key) VALUES (?, ?, ?, ?, ?, ?)");
+      ks.bind(1, id).bind(2, k.recipient_id).bind(3, k.enc.eph_x25519_pk).bind(4, k.enc.mlkem_ct);
+      ks.bind(5, k.enc.nonce).bind(6, k.enc.wrapped_key);
+      ks.step();
+    }
+    exec("COMMIT");
+    return id;
+  } catch (...) {
+    exec("ROLLBACK");
+    throw;
+  }
+}
+
+std::optional<PrescriptionRow> Storage::prescription(std::int64_t id) {
+  std::lock_guard lock(mu_);
+  Stmt s(db_, (std::string("SELECT ") + kRxCols + " FROM prescriptions WHERE id = ?").c_str());
+  s.bind(1, id);
+  if (!s.step()) return std::nullopt;
+  PrescriptionRow r = read_prescription(s);
+
+  Stmt ks(db_,
+          "SELECT recipient_id, eph_x25519_pk, mlkem_ct, wrap_nonce, wrapped_key FROM prescription_keys "
+          "WHERE rx_id = ? ORDER BY recipient_id");
+  ks.bind(1, id);
+  while (ks.step()) {
+    r.keys.push_back({ks.i64(0), {ks.blob(1), ks.blob(2), ks.blob(3), ks.blob(4)}});
+  }
+  return r;
+}
+
+std::optional<PrescriptionRow> Storage::prescription_by_code(const std::string& rx_code) {
+  std::int64_t id = 0;
+  {
+    std::lock_guard lock(mu_);
+    Stmt s(db_, "SELECT id FROM prescriptions WHERE rx_code = ?");
+    s.bind(1, rx_code);
+    if (!s.step()) return std::nullopt;
+    id = s.i64(0);
+  }
+  return prescription(id);
+}
+
+std::vector<PrescriptionRow> Storage::prescriptions_for_user(std::int64_t user_id) {
+  std::lock_guard lock(mu_);
+  Stmt s(db_, (std::string("SELECT ") + kRxCols +
+               " FROM prescriptions WHERE patient_id = ?1 OR author_id = ?1 ORDER BY id DESC")
+                  .c_str());
+  s.bind(1, user_id);
+  std::vector<PrescriptionRow> out;
+  while (s.step()) out.push_back(read_prescription(s));
+  return out;
+}
+
+bool Storage::mark_dispensed(std::int64_t id, std::int64_t ts) {
+  std::lock_guard lock(mu_);
+  Stmt s(db_,
+         "UPDATE prescriptions SET dispensed_at = ? WHERE id = ? AND dispensed_at IS NULL AND revoked_at IS NULL");
+  s.bind(1, ts).bind(2, id);
+  s.step();
+  return sqlite3_changes(db_) == 1;
+}
+
+bool Storage::mark_revoked(std::int64_t id, std::int64_t ts) {
+  std::lock_guard lock(mu_);
+  Stmt s(db_,
+         "UPDATE prescriptions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL AND dispensed_at IS NULL");
+  s.bind(1, ts).bind(2, id);
+  s.step();
+  return sqlite3_changes(db_) == 1;
 }
 
 // ---- Audit ---------------------------------------------------------------------------

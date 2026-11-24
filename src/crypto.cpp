@@ -317,6 +317,25 @@ std::string to_hex(const Bytes& data) {
   return s;
 }
 
+std::string to_base64url(const std::uint8_t* data, std::size_t size) {
+  constexpr int variant = sodium_base64_VARIANT_URLSAFE_NO_PADDING;
+  std::string s(sodium_base64_encoded_len(size, variant), '\0');
+  sodium_bin2base64(s.data(), s.size(), data, size, variant);
+  s.resize(std::strlen(s.c_str()));
+  return s;
+}
+
+std::optional<Bytes> from_base64url(std::string_view text) {
+  Bytes out(text.size());
+  std::size_t len = 0;
+  if (sodium_base642bin(out.data(), out.size(), text.data(), text.size(), nullptr, &len, nullptr,
+                        sodium_base64_VARIANT_URLSAFE_NO_PADDING) != 0) {
+    return std::nullopt;
+  }
+  out.resize(len);
+  return out;
+}
+
 // ---- Key files -------------------------------------------------------------------------
 //
 // Layout: "SHK1" | opslimit u64 | memlimit u64 | salt[16] | nonce[24] | AEAD ciphertext

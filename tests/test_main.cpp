@@ -9,7 +9,10 @@
 #include <string>
 #include <vector>
 
+#include "sentinel/attack_lab.hpp"
+#include "sentinel/clinic_authority.hpp"
 #include "sentinel/crypto.hpp"
+#include "sentinel/prescriptions.hpp"
 #include "sentinel/session.hpp"
 #include "sentinel/storage.hpp"
 #include "sentinel/vault.hpp"
@@ -125,53 +128,157 @@ void test_key_file() {
 
 // ---- Vault ------------------------------------------------------------------
 
-void test_vault_end_to_end() {
+// A fresh vault with two doctors and two patients, all logged in.
+struct Fixture {
   TempDir dir;
-  Storage db(dir.path / "test.db");
-  SessionManager sessions(std::chrono::seconds(60));
-  Vault vault(db, sessions, dir.path / "keys");
+  Storage db{dir.path / "test.db"};
+  SessionManager sessions{std::chrono::seconds(60)};
+  ClinicAuthority authority{dir.path / "authority", pass("clinic-authority-pass")};
+  Vault vault{db, sessions, authority, dir.path / "keys"};
+  PrescriptionService rx{vault, "http://127.0.0.1:8080"};
+  AttackLab lab{vault, rx};
+  std::shared_ptr<const Session> doc, other, pat, pat2;
+  std::string pat_token;
 
-  vault.register_user("dr_house", "doctor", pass("doctor-pass-123"));
-  vault.register_user("dr_other", "doctor", pass("doctor-pass-456"));
-  vault.register_user("pat_jane", "patient", pass("patient-pass-1"));
+  Fixture() {
+    vault.register_user("dr_house", "doctor", pass("doctor-pass-123"));
+    vault.register_user("dr_other", "doctor", pass("doctor-pass-456"));
+    vault.register_user("pat_jane", "patient", pass("patient-pass-1"));
+    vault.register_user("pat_john", "patient", pass("patient-pass-2"));
+    doc = vault.require_session(vault.login("dr_house", pass("doctor-pass-123")));
+    other = vault.require_session(vault.login("dr_other", pass("doctor-pass-456")));
+    pat_token = vault.login("pat_jane", pass("patient-pass-1"));
+    pat = vault.require_session(pat_token);
+    pat2 = vault.require_session(vault.login("pat_john", pass("patient-pass-2")));
+  }
+};
+
+constexpr const char* kRxContent =
+    R"({"medications":[{"name":"Amoxicillin","dose":"500 mg","frequency":"3x daily","duration":"7 days","quantity":"21"}],"instructions":"After food"})";
+
+void test_vault_end_to_end() {
+  Fixture f;
+  auto& vault = f.vault;
   CHECK(throws_status(409, [&] { vault.register_user("pat_jane", "patient", pass("patient-pass-1")); }));
   CHECK(throws_status(400, [&] { vault.register_user("x", "patient", pass("patient-pass-1")); }));
   CHECK(throws_status(401, [&] { vault.login("pat_jane", pass("wrong-pass-00")); }));
+  CHECK(vault.identity(*f.doc).certified);
 
-  auto doc = vault.require_session(vault.login("dr_house", pass("doctor-pass-123")));
-  auto other = vault.require_session(vault.login("dr_other", pass("doctor-pass-456")));
-  std::string pat_token = vault.login("pat_jane", pass("patient-pass-1"));
-  auto pat = vault.require_session(pat_token);
+  CHECK(throws_status(403, [&] { vault.create_record(*f.pat, "pat_jane", "{}"); }));
+  std::int64_t id = vault.create_record(*f.doc, "pat_jane", R"({"diagnosis":"flu"})");
 
-  CHECK(throws_status(403, [&] { vault.create_record(*pat, "pat_jane", "{}"); }));
-  std::int64_t id = vault.create_record(*doc, "pat_jane", R"({"diagnosis":"flu"})");
+  CHECK(vault.open_record(*f.pat, id).plaintext == R"({"diagnosis":"flu"})");
+  CHECK(vault.open_record(*f.doc, id).check.ok());
+  CHECK(throws_status(403, [&] { vault.open_record(*f.other, id); }));
+  CHECK(vault.list_records(*f.pat).size() == 1 && vault.list_records(*f.other).empty());
 
-  CHECK(vault.open_record(*pat, id).plaintext == R"({"diagnosis":"flu"})");
-  CHECK(vault.open_record(*doc, id).signature.ok());
-  CHECK(throws_status(403, [&] { vault.open_record(*other, id); }));
-  CHECK(vault.list_records(*pat).size() == 1 && vault.list_records(*other).empty());
-
-  // Tamper detection, then restore.
-  CHECK(vault.toggle_tamper(*doc, id));
-  OpenedRecord t = vault.open_record(*pat, id);
-  CHECK(!t.signature.ok() && t.plaintext.empty());
-  CHECK(!vault.verify_record(*pat, id).signature.ok());
-  CHECK(vault.toggle_tamper(*doc, id));
-  CHECK(vault.verify_record(*pat, id).signature.ok());
-
-  // Harvest-now-decrypt-later.
-  HndlReport h = vault.harvest_now_decrypt_later(*pat, id);
-  CHECK(!h.hybrid_attack_succeeded && h.classical_attack_succeeded);
-  CHECK(h.classical_leak_preview.find("flu") != std::string::npos);
+  // Live tamper detection, then restore.
+  CHECK(vault.toggle_tamper(*f.doc, id));
+  OpenedRecord t = vault.open_record(*f.pat, id);
+  CHECK(!t.check.ok() && t.plaintext.empty());
+  CHECK(!vault.verify_record(*f.pat, id).check.ok());
+  CHECK(vault.toggle_tamper(*f.doc, id));
+  CHECK(vault.verify_record(*f.pat, id).check.ok());
 
   // Audit chain and signatures all valid; patient sees only their entries.
-  auto audit = vault.audit(*doc);
+  auto audit = vault.audit(*f.doc);
   CHECK(audit.size() > 5);
   for (auto& e : audit) CHECK(e.chain_ok && e.signature.ok());
-  for (auto& e : vault.audit(*pat)) CHECK(e.actor == "pat_jane" || e.record_id == id);
+  for (auto& e : vault.audit(*f.pat)) CHECK(e.actor == "pat_jane" || e.record_id == id);
 
-  vault.logout(pat_token);
-  CHECK(throws_status(401, [&] { vault.require_session(pat_token); }));
+  vault.logout(f.pat_token);
+  CHECK(throws_status(401, [&] { vault.require_session(f.pat_token); }));
+}
+
+void test_clinic_authority() {
+  TempDir dir;
+  PublicKeys pub;
+  {
+    ClinicAuthority ca(dir.path, pass("authority-pass"));
+    pub = ca.pub();
+    KeyPair user = generate_keypair();
+    UserRow row{1, "dr_a", "doctor", user.pub, 0, ca.certify("dr_a", "doctor", user.pub)};
+    CHECK(ca.check(row).ok());
+    row.role = "patient";  // certificate binds the role
+    CHECK(!ca.check(row).ok());
+  }
+  ClinicAuthority reloaded(dir.path, pass("authority-pass"));
+  CHECK(reloaded.pub().mldsa == pub.mldsa);
+  bool threw = false;
+  try {
+    ClinicAuthority wrong(dir.path, pass("not-the-passphrase"));
+  } catch (const CryptoError&) {
+    threw = true;
+  }
+  CHECK(threw);
+}
+
+void test_prescriptions() {
+  Fixture f;
+  CHECK(throws_status(403, [&] { f.rx.issue(*f.pat, "pat_jane", kRxContent, 30); }));
+  std::int64_t id = f.rx.issue(*f.doc, "pat_jane", kRxContent, 30);
+
+  RxView v = f.rx.open(*f.pat, id);
+  CHECK(v.check.ok() && v.content_json == kRxContent && v.meta.status == "active");
+  CHECK(v.qr_svg.rfind("<svg", 0) == 0 && v.verify_url.find(v.pharmacy_code) != std::string::npos);
+  CHECK(throws_status(403, [&] { f.rx.open(*f.other, id); }));
+
+  // Pharmacy flow: verify, dispense once, refuse the replay.
+  RxVerification ok = f.rx.verify_code(v.verify_url);
+  CHECK(ok.ok() && ok.meta->author == "dr_house");
+  CHECK(f.rx.dispense(v.pharmacy_code).dispensed_now);
+  CHECK(f.rx.verify_code(v.pharmacy_code).verdict == "dispensed");
+  RxVerification again = f.rx.dispense(v.pharmacy_code);
+  CHECK(again.verdict == "dispensed" && !again.dispensed_now);
+  CHECK(throws_status(409, [&] { f.rx.revoke(*f.doc, id); }));
+
+  // Wrong key or unknown code.
+  std::string bad = v.pharmacy_code;
+  bad.back() = bad.back() == 'A' ? 'B' : 'A';
+  CHECK(f.rx.verify_code(bad).verdict == "unreadable" || f.rx.verify_code(bad).verdict == "invalid_code");
+  CHECK(f.rx.verify_code("SHRX1.RX-00000-00000.AAAA").verdict == "invalid_code");
+  CHECK(f.rx.verify_code("hello").verdict == "invalid_code");
+
+  // Revocation.
+  std::int64_t id2 = f.rx.issue(*f.doc, "pat_jane", kRxContent, 30);
+  CHECK(throws_status(403, [&] { f.rx.revoke(*f.pat, id2); }));
+  f.rx.revoke(*f.doc, id2);
+  CHECK(f.rx.verify_code(f.rx.open(*f.pat, id2).pharmacy_code).verdict == "revoked");
+}
+
+void test_attack_lab_blocks_everything() {
+  Fixture f;
+  std::int64_t rec = f.vault.create_record(*f.doc, "pat_jane", R"({"diagnosis":"flu"})");
+  std::int64_t rx = f.rx.issue(*f.doc, "pat_jane", kRxContent, 30);
+
+  for (const auto& sc : AttackLab::scenarios()) {
+    LabParams p;
+    p.target_id = sc.target == "record" ? rec : rx;
+    p.year = 2040;
+    LabResult r = f.lab.run(*f.pat, sc.id, p);
+    if (r.attack_succeeded) std::printf("    scenario %s was not blocked\n", sc.id.c_str());
+    CHECK(!r.attack_succeeded && !r.steps.empty());
+  }
+
+  // Classical contrasts that the demo relies on.
+  LabParams p;
+  p.target_id = rec;
+  p.year = 2040;
+  LabResult q = f.lab.run(*f.pat, "qday", p);
+  CHECK(q.classical_succeeds && q.leaked_preview.find("flu") != std::string::npos);
+  p.year = 2026;
+  CHECK(!f.lab.run(*f.pat, "qday", p).classical_succeeds);
+  CHECK(f.lab.run(*f.pat, "quantum_forgery", p).classical_succeeds);
+  CHECK(f.lab.run(*f.pat, "key_substitution", p).classical_succeeds);
+
+  // Sandboxed: the real record and prescription are untouched.
+  CHECK(f.vault.verify_record(*f.pat, rec).check.ok());
+  CHECK(f.rx.open(*f.pat, rx).meta.status == "active");
+
+  // Authorisation still applies inside the lab.
+  p.target_id = rec;
+  CHECK(throws_status(403, [&] { f.lab.run(*f.pat2, "tamper", p); }));
+  CHECK(throws_status(404, [&] { f.lab.run(*f.pat, "no_such_attack", p); }));
 }
 
 void test_session_idle_timeout() {
@@ -194,6 +301,9 @@ int main() {
       {"aead", test_aead},
       {"encrypted key file", test_key_file},
       {"vault end to end", test_vault_end_to_end},
+      {"clinic authority certificates", test_clinic_authority},
+      {"e-prescriptions", test_prescriptions},
+      {"attack lab blocks every scenario", test_attack_lab_blocks_everything},
       {"session idle timeout", test_session_idle_timeout},
   };
   for (auto& [name, fn] : tests) {
