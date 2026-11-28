@@ -362,7 +362,8 @@ void test_assistant_with_model() {
   explain.kind = "record";
   explain.target_id = rec;
   JobSnapshot j = wait(*f.pat, a.ask(*f.pat, explain));
-  std::printf("    record explanation: %d tokens in %.1f s\n", j.stats.generated_tokens, j.stats.generate_ms / 1000);
+  std::printf("    record explanation: read %d prompt tokens in %.0f ms, wrote %d tokens in %.1f s\n", j.stats.prompt_tokens,
+              j.stats.prompt_ms, j.stats.generated_tokens, j.stats.generate_ms / 1000);
   CHECK(j.state == "done" && j.text.size() > 50);
   CHECK(throws_status(404, [&] { a.poll(*f.pat2, j.id); }));  // other users cannot read the job
 
@@ -379,6 +380,7 @@ void test_assistant_with_model() {
   CHECK(throws_status(403, [&] { a.ask(*f.pat, draft); }));
   JobSnapshot dj = wait(*f.doc, a.ask(*f.doc, draft));
   std::printf("    draft: %s\n", dj.draft_json ? dj.draft_json->c_str() : dj.error.c_str());
+  std::printf("    draft: wrote %d tokens in %.1f s (grammar-constrained)\n", dj.stats.generated_tokens, dj.stats.generate_ms / 1000);
   for (const auto& w : dj.warnings) std::printf("    draft warning: %s\n", w.c_str());
   CHECK(dj.state == "done" && dj.draft_json && dj.draft_json->find("neumonia") != std::string::npos);
 

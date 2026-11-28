@@ -207,6 +207,7 @@ GenerationStats LocalModel::generate(const std::vector<ChatMessage>& messages, c
     }
   }
   wipe(tokens);
+  llama_synchronize(ctx_);  // GPU work is asynchronous: wait for it so the timing is real
   stats.prompt_ms = ms_since(t0);
 
   // Generate.
